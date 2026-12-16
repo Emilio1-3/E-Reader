@@ -96,6 +96,18 @@ export async function getUser(uid) {
 	return snap.exists() ? { uid, ...snap.data() } : null;
 }
 
+// Other users' records, read at most once per session (used for chat names/colours).
+const userCache = new Map();
+export function getUserCached(uid) {
+	if (!userCache.has(uid)) {
+		userCache.set(uid, getUser(uid).catch((err) => {
+			userCache.delete(uid); // allow a later retry
+			throw err;
+		}));
+	}
+	return userCache.get(uid);
+}
+
 export async function updateUser(uid, fields) {
 	await updateDoc(doc(db, 'users', uid), {
 		...fields,
@@ -105,40 +117,60 @@ export async function updateUser(uid, fields) {
 
 // ─── ROOMS ────────────────────────────────────────────────────────────────────
 
-export async function createRoom({
-	roomId,
-	hostId,
-	hostName,
-	bookTitle,
-	totalChunks,
-}) {
-	const batch = writeBatch(db);
+function roomError(code, message, extra = {}) {
+	return Object.assign(new Error(message), { code, ...extra });
+}
 
-	batch.set(doc(db, 'rooms', roomId), {
-		hostId,
-		hostName,
-		partnerId: null, // ← will be filled when partner joins
-		partnerName: null,
-		bookTitle,
-		totalChunks,
-		createdAt: serverTimestamp(),
-		updatedAt: serverTimestamp(),
+/**
+ * Create the room doc (plus the host's progress doc). Call this BEFORE writing
+ * any pdfChunks: the security rules only let the room's host write chunks.
+ * totalChunks starts at 0 and is set by setRoomBookUploaded() once the upload
+ * finishes, so a partner cannot open a half-uploaded book.
+ * Throws code 'room/code-taken' if the room exists. Firestore may also reject
+ * with 'permission-denied' when the code belongs to someone else's room.
+ */
+export async function createRoom({ roomId, hostId, hostName, bookTitle }) {
+	const roomRef = doc(db, 'rooms', roomId);
+	await runTransaction(db, async (tx) => {
+		const existing = await tx.get(roomRef);
+		if (existing.exists()) throw roomError('room/code-taken', `Room code ${roomId} is taken`);
+		tx.set(roomRef, {
+			hostId,
+			hostName,
+			partnerId: null, // ← will be filled when partner joins
+			partnerName: null,
+			bookTitle,
+			totalChunks: 0,
+			createdAt: serverTimestamp(),
+			updatedAt: serverTimestamp(),
+		});
+		tx.set(doc(db, 'rooms', roomId, 'progress', hostId), {
+			currentPage: 0,
+			updatedAt: serverTimestamp(),
+		});
 	});
-
-	batch.set(doc(db, 'rooms', roomId, 'progress', hostId), {
-		currentPage: 0,
-		updatedAt: serverTimestamp(),
-	});
-
-	await batch.commit();
 	return roomId;
 }
 
+/** Host: record that the book upload finished. */
+export async function setRoomBookUploaded(roomId, totalChunks) {
+	await updateDoc(doc(db, 'rooms', roomId), { totalChunks, updatedAt: serverTimestamp() });
+}
+
+/**
+ * Join a room as its partner.
+ * Throws code 'room/not-found', or 'room/is-host' (with .room) when the user is
+ * the room's host. When the room already has a different partner, Firestore
+ * rejects the update with 'permission-denied'.
+ */
 export async function joinRoom({ roomId, userId, userName }) {
 	const roomRef = doc(db, 'rooms', roomId);
 	const snap = await getDoc(roomRef);
-	if (!snap.exists()) throw new Error('Room not found');
+	if (!snap.exists()) throw roomError('room/not-found', 'Room not found');
 	const data = snap.data();
+	if (data.hostId === userId) {
+		throw roomError('room/is-host', 'You are the host of this room', { room: { roomId, ...data } });
+	}
 
 	const batch = writeBatch(db);
 	// ✅ Write both partnerId AND partnerName so the host can subscribe to partner's progress

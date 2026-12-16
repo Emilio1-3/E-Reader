@@ -1,9 +1,14 @@
 // src/screens/Homepage.jsx
 import { useState, useRef, useEffect } from "react";
 import { useApp } from "../App";
-import { createRoom, joinRoom, getRoom, uploadPdfChunked } from "../Db";
+import { createRoom, joinRoom, getRoom, uploadPdfChunked, setRoomBookUploaded } from "../Db";
 
-const randomId    = () => Math.random().toString(36).slice(2, 8).toUpperCase();
+const CODE_LENGTH   = 6;
+const CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+// Always exactly CODE_LENGTH characters.
+const randomId    = () => Array.from(crypto.getRandomValues(new Uint8Array(CODE_LENGTH)))
+  .map(b => CODE_ALPHABET[b % CODE_ALPHABET.length]).join("");
+const MAX_CODE_ATTEMPTS = 5;
 const randomColor = () => ["#c2783a","#6b8f71","#7a6fa0","#b5804a","#4f7fa3","#a05a6b"][Math.floor(Math.random()*6)];
 
 // ─── Shared UI ────────────────────────────────────────────────────────────────
@@ -167,7 +172,7 @@ function WelcomeStep({ onStartReading, onJoinRoom, pendingRoomCode, user, profil
 }
 
 // ─── Join by code screen ──────────────────────────────────────────────────────
-function JoinStep({ prefillCode, onJoin, onBack, loading, error }) {
+function JoinStep({ prefillCode, onJoin, onBack, loading, error, errorAction }) {
   const [code, setCode] = useState(prefillCode || "");
 
   return (
@@ -189,19 +194,24 @@ function JoinStep({ prefillCode, onJoin, onBack, loading, error }) {
           onChange={e => setCode(e.target.value.toUpperCase().slice(0, 6))}
           placeholder="e.g. AB12CD"
           autoFocus
-          onKeyDown={e => e.key === "Enter" && code.length === 6 && onJoin(code)}
+          onKeyDown={e => e.key === "Enter" && code.length === CODE_LENGTH && !loading && onJoin(code)}
           style={{ letterSpacing: "0.2em", fontSize: "1.3rem", fontWeight: 700, textAlign: "center" }}
         />
 
         {error && (
-          <div style={{ marginTop: "0.75rem", background: "#fdf0ee", border: "1px solid #e8a090", borderRadius: 8, padding: "0.6rem 0.9rem", color: "#c0392b", fontSize: "0.82rem" }}>
-            ⚠️ {error}
+          <div role="alert" style={{ marginTop: "0.75rem", background: "#fdf0ee", border: "1px solid #e8a090", borderRadius: 8, padding: "0.6rem 0.9rem", color: "#c0392b", fontSize: "0.82rem", display: "flex", alignItems: "center", gap: "0.5rem" }}>
+            <span style={{ flex: 1 }}>⚠️ {error}</span>
+            {errorAction && (
+              <button onClick={errorAction.onClick} style={{ color: "var(--amber)", fontWeight: 700, fontSize: "0.82rem", whiteSpace: "nowrap", cursor: "pointer" }}>
+                {errorAction.label}
+              </button>
+            )}
           </div>
         )}
 
         <PrimaryButton
           onClick={() => onJoin(code)}
-          disabled={code.length < 4}
+          disabled={code.length !== CODE_LENGTH}
           loading={loading}
           style={{ marginTop: "1.25rem" }}
         >
@@ -374,6 +384,7 @@ export default function HomePage({ pendingRoomCode }) {
   const [loading,    setLoading]    = useState(false);
   const [uploadPct,  setUploadPct]  = useState(0);
   const [joinError,  setJoinError]  = useState("");
+  const [joinErrorAction, setJoinErrorAction] = useState(null);
 
   // ── Upload PDF as chunks into Firestore, then create room ──
   const handleBookUploaded = async (uploadedBook) => {
@@ -381,23 +392,34 @@ export default function HomePage({ pendingRoomCode }) {
     setLoading(true);
     setUploadPct(0);
     try {
-      const newRoomId = randomId();
+      // 1. Create the room doc first: the rules only let the room's host write
+      //    pdfChunks. If the code is taken, try a fresh one (up to 5 times).
+      let newRoomId = null;
+      for (let attempt = 1; !newRoomId; attempt++) {
+        const candidate = randomId();
+        try {
+          await createRoom({
+            roomId:    candidate,
+            hostId:    user.uid,
+            hostName:  profile?.displayName || user.displayName || "Reader",
+            bookTitle: uploadedBook.title,
+          });
+          newRoomId = candidate;
+        } catch (err) {
+          const taken = err.code === "room/code-taken" || err.code === "permission-denied";
+          if (!taken || attempt >= MAX_CODE_ATTEMPTS) throw err;
+        }
+      }
 
-      // 1. Split PDF into ~600KB base64 chunks → write each as a Firestore doc
+      // 2. Split PDF into ~600KB base64 chunks → write each as a Firestore doc
       const totalChunks = await uploadPdfChunked(
         uploadedBook.file,
         newRoomId,
         setUploadPct
       );
 
-      // 2. Create room doc — just stores metadata + chunk count, no PDF data
-      await createRoom({
-        roomId:       newRoomId,
-        hostId:       user.uid,
-        hostName:     profile?.displayName || user.displayName || "Reader",
-        bookTitle:    uploadedBook.title,
-        totalChunks,
-      });
+      // 3. Mark the book as ready (partners can open it from now on)
+      await setRoomBookUploaded(newRoomId, totalChunks);
 
       setBook(b => ({ ...b, totalChunks, roomId: newRoomId }));
       setRoomId(newRoomId);
@@ -424,10 +446,38 @@ export default function HomePage({ pendingRoomCode }) {
   };
 
   // ── Join a room by code ──
+  // ── Open a room you host (e.g. you entered your own code) ──
+  const openOwnRoom = (room) => {
+    navigate("reader", {
+      session: {
+        roomId: room.roomId,
+        hostId: user.uid,
+        partner: room.partnerId
+          ? { name: room.partnerName || "Partner", color: randomColor(), userId: room.partnerId }
+          : { name: "Waiting…", color: randomColor(), userId: "pending" },
+        book: { title: room.bookTitle, totalChunks: room.totalChunks },
+      },
+    });
+  };
+
+  const showJoinError = (message, action = null) => {
+    setJoinError(message);
+    setJoinErrorAction(action);
+    setStep("join"); // the Welcome step has no error area
+    setLoading(false);
+  };
+
+  // ── Join a room by code ──
   const handleJoinRoom = async (code) => {
     if (!code) return;
+    code = code.trim().toUpperCase();
+    if (code.length !== CODE_LENGTH) {
+      showJoinError(`Room codes are ${CODE_LENGTH} characters long.`);
+      return;
+    }
     setLoading(true);
     setJoinError("");
+    setJoinErrorAction(null);
     try {
       const roomData = await joinRoom({
         roomId:   code,
@@ -436,8 +486,7 @@ export default function HomePage({ pendingRoomCode }) {
       });
 
       if (!roomData.totalChunks) {
-        setJoinError("This room has no book loaded yet.");
-        setLoading(false);
+        showJoinError("This room has no book loaded yet. Try again once the host's upload finishes.");
         return;
       }
 
@@ -458,8 +507,15 @@ export default function HomePage({ pendingRoomCode }) {
       });
     } catch (err) {
       console.error("Join failed:", err);
-      setJoinError("Room not found. Please check the code and try again.");
-      setLoading(false);
+      if (err.code === "room/not-found") {
+        showJoinError(`No room found with code ${code}. Check the code and try again.`);
+      } else if (err.code === "room/is-host") {
+        showJoinError("You're the host of this room.", { label: "Open it →", onClick: () => openOwnRoom(err.room) });
+      } else if (err.code === "permission-denied") {
+        showJoinError("This room already has two readers.");
+      } else {
+        showJoinError("Couldn't join the room. Check your connection and try again.");
+      }
     }
   };
 
@@ -501,6 +557,7 @@ export default function HomePage({ pendingRoomCode }) {
       onBack={() => setStep("welcome")}
       loading={loading}
       error={joinError}
+      errorAction={joinErrorAction}
     />
   );
 

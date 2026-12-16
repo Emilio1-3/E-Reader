@@ -1,9 +1,10 @@
 // src/firebase/Useroom.js
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
 	subscribeToProgress,
 	subscribeToMessages,
 	subscribeToRoom,
+	getUserCached,
 	saveProgress,
 	sendMessage as dbSendMessage,
 } from './Db';
@@ -21,6 +22,10 @@ export function useRoom({
 	const [loaded, setLoaded] = useState(false);
 	const [livePartner, setLivePartner] = useState(null);
 	const [roomEnded, setRoomEnded] = useState(false);
+	// Sender lookups for chat: names from the room doc, colours (and fallback
+	// names) from each sender's user record, read once and cached.
+	const [roomNames, setRoomNames] = useState({});
+	const [userRecords, setUserRecords] = useState({});
 	const [activePartnerId, setActivePartnerId] = useState(
 		seedPartnerUserId || null,
 	);
@@ -41,6 +46,11 @@ export function useRoom({
 			const hostName = roomData.hostName || null;
 			const partnerId = roomData.partnerId || null;
 			const partnerName = roomData.partnerName || null;
+
+			setRoomNames({
+				...(hostId && hostName ? { [hostId]: hostName } : {}),
+				...(partnerId && partnerName ? { [partnerId]: partnerName } : {}),
+			});
 
 			const amHost = myUserId === hostId;
 
@@ -93,6 +103,48 @@ export function useRoom({
 		return subscribeToMessages({ roomId, onChange: setMessages });
 	}, [roomId]);
 
+	// ── 4. Load each sender's user record once (for name/colour) ───────────────
+	const senderIds = useMemo(() => {
+		const ids = new Set(Object.keys(roomNames));
+		for (const m of messages) {
+			if (m.userId) ids.add(m.userId);
+			if (m.replyTo?.userId) ids.add(m.replyTo.userId);
+		}
+		return [...ids].sort().join(',');
+	}, [messages, roomNames]);
+
+	useEffect(() => {
+		if (!senderIds) return;
+		let alive = true;
+		for (const uid of senderIds.split(',')) {
+			getUserCached(uid)
+				.then((rec) => {
+					if (alive) setUserRecords((r) => (r[uid] ? r : { ...r, [uid]: rec || {} }));
+				})
+				.catch((err) => console.warn('Could not load user', uid, err));
+		}
+		return () => { alive = false; };
+	}, [senderIds]);
+
+	// Show names/colours by the message's userId, never the name/color stored
+	// on the message (which the sender could set to anything).
+	const resolvedMessages = useMemo(() => {
+		const nameFor = (uid) => roomNames[uid] || userRecords[uid]?.displayName || 'Reader';
+		const colorFor = (uid) => userRecords[uid]?.color || '#999';
+		return messages.map((m) => ({
+			...m,
+			name: nameFor(m.userId),
+			color: colorFor(m.userId),
+			...(m.replyTo ? { replyTo: { ...m.replyTo, name: nameFor(m.replyTo.userId) } } : {}),
+		}));
+	}, [messages, roomNames, userRecords]);
+
+	const partnerColor = livePartner ? userRecords[livePartner.userId]?.color : undefined;
+	const resolvedPartner = useMemo(
+		() => (livePartner ? { ...livePartner, color: livePartner.color ?? partnerColor } : null),
+		[livePartner, partnerColor],
+	);
+
 	// ── Save page (debounced 600ms) ──────────────────────────────────────────────
 	const savePage = useCallback(
 		(page) => {
@@ -129,11 +181,11 @@ export function useRoom({
 	return {
 		myPage,
 		partnerPage,
-		messages,
+		messages: resolvedMessages,
 		savePage,
 		sendMessage,
 		loaded,
-		livePartner,
+		livePartner: resolvedPartner,
 		roomEnded,
 	};
 }
