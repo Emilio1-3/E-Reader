@@ -12,6 +12,7 @@ import {
 	onSnapshot,
 	serverTimestamp,
 	writeBatch,
+	runTransaction,
 } from 'firebase/firestore';
 import { db } from './config';
 
@@ -54,21 +55,38 @@ export async function downloadPdfChunked(roomId, totalChunks, onProgress) {
 
 // ─── USERS ────────────────────────────────────────────────────────────────────
 
+/**
+ * Create the user record, or fill in only the fields it is missing.
+ * Never overwrites a value that is already stored. Runs in a transaction so it
+ * cannot clobber a concurrent write (e.g. sign-up saving the chosen name/colour).
+ */
 export async function upsertUser({ uid, displayName, email, photoURL, color }) {
-	const ref2 = doc(db, 'users', uid);
-	const snap = await getDoc(ref2);
-	if (!snap.exists()) {
-		await setDoc(ref2, {
-			displayName: displayName || 'Reader',
-			email: email || '',
-			photoURL: photoURL || null,
-			color: color || '#c2783a',
-			createdAt: serverTimestamp(),
-			lastSeen: serverTimestamp(),
-		});
-	} else {
-		await updateDoc(ref2, { lastSeen: serverTimestamp() });
-	}
+	const userRef = doc(db, 'users', uid);
+	const defaults = {
+		displayName: displayName || 'Reader',
+		email: email || '',
+		photoURL: photoURL || null,
+		color: color || '#c2783a',
+	};
+	await runTransaction(db, async (tx) => {
+		const snap = await tx.get(userRef);
+		if (!snap.exists()) {
+			tx.set(userRef, { ...defaults, createdAt: serverTimestamp(), lastSeen: serverTimestamp() });
+			return;
+		}
+		const data = snap.data();
+		const missing = {};
+		for (const [key, value] of Object.entries(defaults)) {
+			if (data[key] === undefined || data[key] === '') missing[key] = value;
+		}
+		if (data.createdAt === undefined) missing.createdAt = serverTimestamp();
+		tx.update(userRef, { ...missing, lastSeen: serverTimestamp() });
+	});
+}
+
+/** Write the given fields onto the user record, creating it if needed. */
+export async function saveUserFields(uid, fields) {
+	await setDoc(doc(db, 'users', uid), fields, { merge: true });
 }
 
 export async function getUser(uid) {

@@ -1,6 +1,6 @@
 // src/AuthContext.jsx
 // Holds the one shared copy of auth state. Subscribes to onAuthStateChanged once.
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
 	onAuthStateChanged,
 	signInWithPopup,
@@ -16,9 +16,13 @@ export function AuthProvider({ children }) {
 	const [profile, setProfile] = useState(null);
 	const [loading, setLoading] = useState(true);
 	const [error,   setError]   = useState(null);
+	// Each profile load takes a number; only the newest load may set the profile,
+	// so a slow older read cannot overwrite a fresher one.
+	const loadSeq = useRef(0);
 
 	// Runs for every auth change and for retry(). Never leaves loading stuck on true.
 	const handleAuthUser = useCallback(async (firebaseUser) => {
+		const seq = ++loadSeq.current;
 		setError(null);
 		try {
 			if (firebaseUser) {
@@ -31,7 +35,8 @@ export function AuthProvider({ children }) {
 					photoURL:    firebaseUser.photoURL,
 					color:       '#c2783a',
 				});
-				setProfile(await getUser(firebaseUser.uid));
+				const p = await getUser(firebaseUser.uid);
+				if (seq === loadSeq.current) setProfile(p);
 			} else {
 				setUser(null);
 				setProfile(null);
@@ -45,6 +50,14 @@ export function AuthProvider({ children }) {
 	}, []);
 
 	useEffect(() => onAuthStateChanged(auth, handleAuthUser), [handleAuthUser]);
+
+	// Re-read the profile from Firestore (e.g. after sign-up saved the chosen name).
+	const refreshProfile = useCallback(async () => {
+		if (!auth.currentUser) return;
+		const seq = ++loadSeq.current;
+		const p = await getUser(auth.currentUser.uid);
+		if (seq === loadSeq.current) setProfile(p);
+	}, []);
 
 	const retry = useCallback(() => {
 		setLoading(true);
@@ -77,8 +90,8 @@ export function AuthProvider({ children }) {
 	}, []);
 
 	const value = useMemo(
-		() => ({ user, profile, loading, error, retry, signInWithGoogle, signOut, updateProfile }),
-		[user, profile, loading, error, retry, signInWithGoogle, signOut, updateProfile],
+		() => ({ user, profile, loading, error, retry, refreshProfile, signInWithGoogle, signOut, updateProfile }),
+		[user, profile, loading, error, retry, refreshProfile, signInWithGoogle, signOut, updateProfile],
 	);
 
 	return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
