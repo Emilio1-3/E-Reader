@@ -162,6 +162,19 @@ describe('e. partner updates', () => {
 	});
 });
 
+describe('room names stay current (updateMyRoomName)', () => {
+	it('the host can update their own hostName', async () => {
+		await assertSucceeds(updateDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM), { hostName: 'Alicia', updatedAt: serverTimestamp() }));
+	});
+	it('the partner can update their own partnerName', async () => {
+		await assertSucceeds(updateDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM), { partnerName: 'Robert', updatedAt: serverTimestamp() }));
+	});
+	it("neither can rename the other reader", async () => {
+		await assertFails(updateDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM), { partnerName: 'X', updatedAt: serverTimestamp() }));
+		await assertFails(updateDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM), { hostName: 'X', updatedAt: serverTimestamp() }));
+	});
+});
+
 describe('f. pdfChunks', () => {
 	it('only the host can write chunks', async () => {
 		await assertSucceeds(setDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM, 'pdfChunks', '2'), { index: 2, data: 'CC' }));

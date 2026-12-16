@@ -1938,10 +1938,7 @@ export default function ReaderPage() {
 					totalChunks = room.totalChunks; title = room.bookTitle;
 					if (alive) setSession((s) => ({ ...s, hostId: s.hostId || room.hostId, book: { ...s?.book, totalChunks, title } }));
 				}
-				const base64 = await downloadPdfChunked(roomId, totalChunks, (pct) => { if (alive) setDownloadPct(pct); });
-				const binary = atob(base64);
-				const bytes = new Uint8Array(binary.length);
-				for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+				const bytes = await downloadPdfChunked(roomId, totalChunks, (pct) => { if (alive) setDownloadPct(pct); });
 				const pdfDocument = await pdfjs.getDocument({ data: bytes }).promise;
 				if (alive) { setPdfDoc(pdfDocument); setTotalPages(pdfDocument.numPages); const chs = await extractChapters(pdfDocument); if (alive) setChapters(chs); }
 			} catch (e) { console.error(e); if (alive) setPdfError(`Failed to load PDF: ${e.message}`); }

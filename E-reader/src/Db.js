@@ -15,28 +15,54 @@ import {
 	serverTimestamp,
 	writeBatch,
 	runTransaction,
+	deleteField,
 } from 'firebase/firestore';
 import { db } from './config';
 
 // ─── PDF Chunked Upload ───────────────────────────────────────────────────────
-const CHUNK_SIZE = 600_000;
+/** Largest PDF a host may upload, in megabytes. */
+export const MAX_PDF_MB = 30;
 
+// Each chunk holds CHUNK_BYTES raw bytes, base64-encoded on its own. 450,000 is
+// a multiple of 3, so every chunk except the last encodes to exactly 600,000
+// characters with no padding. Older rooms used 600,000-character slices of one
+// big base64 string; 600,000 is a multiple of 4, so those chunks also decode
+// one at a time and need no separate code path.
+const CHUNK_BYTES = 450_000;
+const DOWNLOAD_CONCURRENCY = 6;
+
+/** How many chunks a file of this size is split into. */
+export function chunkCountFor(byteLength) {
+	return Math.max(1, Math.ceil(byteLength / CHUNK_BYTES));
+}
+
+function bytesToBase64(bytes) {
+	let binary = '';
+	// String.fromCharCode in slices: spreading 450 KB at once overflows the stack.
+	for (let i = 0; i < bytes.length; i += 0x8000) {
+		binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+	}
+	return btoa(binary);
+}
+
+function base64ToBytes(base64) {
+	const binary = atob(base64);
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+	return bytes;
+}
+
+/** Upload the file as base64 chunks. Returns the number of chunks written. */
 export async function uploadPdfChunked(file, roomId, onProgress) {
-	const base64 = await new Promise((resolve, reject) => {
-		const reader = new FileReader();
-		reader.onload = () => resolve(reader.result.split(',')[1]);
-		reader.onerror = reject;
-		reader.readAsDataURL(file);
-	});
-
-	const totalChunks = Math.ceil(base64.length / CHUNK_SIZE);
+	const bytes = new Uint8Array(await file.arrayBuffer());
+	const totalChunks = chunkCountFor(bytes.length);
 	onProgress?.(0);
 
 	for (let i = 0; i < totalChunks; i++) {
-		const chunk = base64.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+		const slice = bytes.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES);
 		await setDoc(doc(db, 'rooms', roomId, 'pdfChunks', String(i)), {
 			index: i,
-			data: chunk,
+			data: bytesToBase64(slice),
 		});
 		onProgress?.(Math.round(((i + 1) / totalChunks) * 100));
 	}
@@ -44,15 +70,37 @@ export async function uploadPdfChunked(file, roomId, onProgress) {
 	return totalChunks;
 }
 
+/**
+ * Download the chunks, 6 at a time, decoding each to bytes as it arrives.
+ * Returns the whole file as one Uint8Array; the full base64 text is never built.
+ */
 export async function downloadPdfChunked(roomId, totalChunks, onProgress) {
-	const parts = [];
-	for (let i = 0; i < totalChunks; i++) {
-		const snap = await getDoc(doc(db, 'rooms', roomId, 'pdfChunks', String(i)));
-		if (!snap.exists()) throw new Error(`Missing chunk ${i}`);
-		parts.push(snap.data().data);
-		onProgress?.(Math.round(((i + 1) / totalChunks) * 100));
+	const parts = new Array(totalChunks);
+	let nextIndex = 0;
+	let done = 0;
+	onProgress?.(0);
+
+	const worker = async () => {
+		while (nextIndex < totalChunks) {
+			const i = nextIndex++;
+			const snap = await getDoc(doc(db, 'rooms', roomId, 'pdfChunks', String(i)));
+			if (!snap.exists()) throw new Error(`Missing chunk ${i}`);
+			parts[i] = base64ToBytes(snap.data().data);
+			done++;
+			onProgress?.(Math.round((done / totalChunks) * 100));
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, totalChunks) }, worker));
+
+	const size = parts.reduce((n, p) => n + p.length, 0);
+	const bytes = new Uint8Array(size);
+	let offset = 0;
+	for (let i = 0; i < parts.length; i++) {
+		bytes.set(parts[i], offset);
+		offset += parts[i].length;
+		parts[i] = null; // let each piece be freed once copied
 	}
-	return parts.join('');
+	return bytes;
 }
 
 // ─── USERS ────────────────────────────────────────────────────────────────────
@@ -61,12 +109,13 @@ export async function downloadPdfChunked(roomId, totalChunks, onProgress) {
  * Create the user record, or fill in only the fields it is missing.
  * Never overwrites a value that is already stored. Runs in a transaction so it
  * cannot clobber a concurrent write (e.g. sign-up saving the chosen name/colour).
+ * The email is NOT stored: any signed-in user can read user records. The UI
+ * reads the user's own email from the Firebase Auth user instead.
  */
-export async function upsertUser({ uid, displayName, email, photoURL, color }) {
+export async function upsertUser({ uid, displayName, photoURL, color }) {
 	const userRef = doc(db, 'users', uid);
 	const defaults = {
 		displayName: displayName || 'Reader',
-		email: email || '',
 		photoURL: photoURL || null,
 		color: color || '#c2783a',
 	};
@@ -82,6 +131,8 @@ export async function upsertUser({ uid, displayName, email, photoURL, color }) {
 			if (data[key] === undefined || data[key] === '') missing[key] = value;
 		}
 		if (data.createdAt === undefined) missing.createdAt = serverTimestamp();
+		// Records written by older versions stored the email; remove it.
+		if (data.email !== undefined) missing.email = deleteField();
 		tx.update(userRef, { ...missing, lastSeen: serverTimestamp() });
 	});
 }
@@ -159,8 +210,8 @@ export async function setRoomBookUploaded(roomId, totalChunks) {
 
 /**
  * Join a room as its partner.
- * Throws code 'room/not-found', or 'room/is-host' (with .room) when the user is
- * the room's host. When the room already has a different partner, Firestore
+ * Throws code 'room/not-found'; 'room/is-host' (with .room) when the user is
+ * the room's host; 'room/uploading' while the host's upload is unfinished. When the room already has a different partner, Firestore
  * rejects the update with 'permission-denied'.
  */
 export async function joinRoom({ roomId, userId, userName }) {
@@ -170,6 +221,9 @@ export async function joinRoom({ roomId, userId, userName }) {
 	const data = snap.data();
 	if (data.hostId === userId) {
 		throw roomError('room/is-host', 'You are the host of this room', { room: { roomId, ...data } });
+	}
+	if (!data.totalChunks) {
+		throw roomError('room/uploading', 'The book is still uploading');
 	}
 
 	const batch = writeBatch(db);
@@ -190,6 +244,14 @@ export async function joinRoom({ roomId, userId, userName }) {
 	return data;
 }
 
+/**
+ * Update the caller's own name on the room ('hostName' for the host,
+ * 'partnerName' for the partner). The rules allow each reader only their own.
+ */
+export async function updateMyRoomName(roomId, field, name) {
+	await updateDoc(doc(db, 'rooms', roomId), { [field]: name, updatedAt: serverTimestamp() });
+}
+
 export async function getRoom(roomId) {
 	const snap = await getDoc(doc(db, 'rooms', roomId));
 	return snap.exists() ? { roomId, ...snap.data() } : null;
@@ -207,20 +269,30 @@ export function subscribeToRoom(roomId, onChange) {
 
 const DELETE_BATCH_SIZE = 450;
 
+async function deleteInBatches(refs) {
+	for (let i = 0; i < refs.length; i += DELETE_BATCH_SIZE) {
+		const batch = writeBatch(db);
+		refs.slice(i, i + DELETE_BATCH_SIZE).forEach((r) => batch.delete(r));
+		await batch.commit();
+	}
+}
+
 /**
  * Delete a room and everything under it (host only).
  * Subcollection docs go first, in batches of at most 450 deletes; the room doc
  * is deleted LAST, because the security rules check the room doc to allow the
  * subcollection deletes.
+ * chunkCount: how many chunk ids to delete when the room's totalChunks is not
+ * set yet (a failed upload), so partly uploaded chunks are removed too.
  */
-export async function deleteRoom(roomId) {
+export async function deleteRoom(roomId, { chunkCount = 0 } = {}) {
 	const roomRef = doc(db, 'rooms', roomId);
 	const roomSnap = await getDoc(roomRef);
 	if (!roomSnap.exists()) return;
 
-	// Book chunks have known ids 0..totalChunks-1. Deleting by id avoids
-	// downloading the whole book just to list it.
-	const totalChunks = roomSnap.data().totalChunks || 0;
+	// Book chunks have known ids 0..n-1. Deleting by id avoids downloading the
+	// whole book just to list it. Deleting an id that was never written is fine.
+	const totalChunks = Math.max(roomSnap.data().totalChunks || 0, chunkCount);
 	const refs = [];
 	for (let i = 0; i < totalChunks; i++) {
 		refs.push(doc(db, 'rooms', roomId, 'pdfChunks', String(i)));
@@ -230,11 +302,12 @@ export async function deleteRoom(roomId) {
 		snap.forEach((d) => refs.push(d.ref));
 	}
 
-	for (let i = 0; i < refs.length; i += DELETE_BATCH_SIZE) {
-		const batch = writeBatch(db);
-		refs.slice(i, i + DELETE_BATCH_SIZE).forEach((r) => batch.delete(r));
-		await batch.commit();
-	}
+	await deleteInBatches(refs);
+
+	// The partner may have sent messages while we were deleting: catch them
+	// right before the room doc goes (after that, nobody may delete them).
+	const lateMessages = await getDocs(collection(db, 'rooms', roomId, 'messages'));
+	await deleteInBatches(lateMessages.docs.map((d) => d.ref));
 
 	await deleteDoc(roomRef);
 }

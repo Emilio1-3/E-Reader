@@ -4,6 +4,7 @@ import {
 	subscribeToProgress,
 	subscribeToMessages,
 	subscribeToRoom,
+	updateMyRoomName,
 	getUserCached,
 	saveProgress,
 	sendMessage as dbSendMessage,
@@ -31,6 +32,9 @@ export function useRoom({
 	);
 
 	const saveTimer = useRef(null);
+	const nameCheckedRef = useRef(false);
+	const myNameRef = useRef(myName);
+	useEffect(() => { myNameRef.current = myName; }, [myName]);
 
 	// ── 1. Subscribe to the room doc ────────────────────────────────────────────
 	// Fires immediately on mount and on every change.
@@ -38,6 +42,7 @@ export function useRoom({
 	// so it correctly resolves livePartner for BOTH the host and the joining user.
 	useEffect(() => {
 		if (!roomId || !myUserId) return;
+		nameCheckedRef.current = false;
 		return subscribeToRoom(roomId, (roomData) => {
 			// Room doc gone: the host ended the room.
 			if (!roomData) { setRoomEnded(true); return; }
@@ -53,6 +58,19 @@ export function useRoom({
 			});
 
 			const amHost = myUserId === hostId;
+
+			// Once per opening: if my profile name differs from my name stored on
+			// the room (I renamed myself since), update only my own name field.
+			if (!nameCheckedRef.current) {
+				nameCheckedRef.current = true;
+				const field = amHost ? 'hostName' : partnerId === myUserId ? 'partnerName' : null;
+				const currentName = myNameRef.current;
+				if (field && currentName && roomData[field] !== currentName) {
+					updateMyRoomName(roomId, field, currentName).catch((err) =>
+						console.warn('Could not update my name on the room:', err),
+					);
+				}
+			}
 
 			if (amHost) {
 				// I am the host — my partner is whoever joined as partnerId

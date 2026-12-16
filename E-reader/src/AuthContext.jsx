@@ -31,7 +31,6 @@ export function AuthProvider({ children }) {
 				await upsertUser({
 					uid:         firebaseUser.uid,
 					displayName: firebaseUser.displayName,
-					email:       firebaseUser.email,
 					photoURL:    firebaseUser.photoURL,
 					color:       '#c2783a',
 				});
