@@ -2,6 +2,8 @@
 import {
 	doc,
 	getDoc,
+	getDocs,
+	deleteDoc,
 	setDoc,
 	updateDoc,
 	addDoc,
@@ -161,26 +163,48 @@ export async function getRoom(roomId) {
 	return snap.exists() ? { roomId, ...snap.data() } : null;
 }
 
-/** Subscribe to a room doc — fires whenever partner joins or room metadata changes */
+/**
+ * Subscribe to a room doc — fires whenever partner joins or room metadata changes.
+ * Calls onChange(null) when the room does not exist (e.g. the host ended it).
+ */
 export function subscribeToRoom(roomId, onChange) {
 	return onSnapshot(doc(db, 'rooms', roomId), (snap) => {
-		if (snap.exists()) onChange({ roomId, ...snap.data() });
+		onChange(snap.exists() ? { roomId, ...snap.data() } : null);
 	});
 }
 
-/** Delete a room and all its subcollection docs (host only) */
-export async function deleteRoom(roomId) {
-	const chunksSnap = await getDoc(doc(db, 'rooms', roomId));
-	const totalChunks = chunksSnap.exists()
-		? chunksSnap.data().totalChunks || 0
-		: 0;
+const DELETE_BATCH_SIZE = 450;
 
-	const batch = writeBatch(db);
+/**
+ * Delete a room and everything under it (host only).
+ * Subcollection docs go first, in batches of at most 450 deletes; the room doc
+ * is deleted LAST, because the security rules check the room doc to allow the
+ * subcollection deletes.
+ */
+export async function deleteRoom(roomId) {
+	const roomRef = doc(db, 'rooms', roomId);
+	const roomSnap = await getDoc(roomRef);
+	if (!roomSnap.exists()) return;
+
+	// Book chunks have known ids 0..totalChunks-1. Deleting by id avoids
+	// downloading the whole book just to list it.
+	const totalChunks = roomSnap.data().totalChunks || 0;
+	const refs = [];
 	for (let i = 0; i < totalChunks; i++) {
-		batch.delete(doc(db, 'rooms', roomId, 'pdfChunks', String(i)));
+		refs.push(doc(db, 'rooms', roomId, 'pdfChunks', String(i)));
 	}
-	batch.delete(doc(db, 'rooms', roomId));
-	await batch.commit();
+	for (const sub of ['messages', 'progress', 'music']) {
+		const snap = await getDocs(collection(db, 'rooms', roomId, sub));
+		snap.forEach((d) => refs.push(d.ref));
+	}
+
+	for (let i = 0; i < refs.length; i += DELETE_BATCH_SIZE) {
+		const batch = writeBatch(db);
+		refs.slice(i, i + DELETE_BATCH_SIZE).forEach((r) => batch.delete(r));
+		await batch.commit();
+	}
+
+	await deleteDoc(roomRef);
 }
 
 // ─── PROGRESS ─────────────────────────────────────────────────────────────────

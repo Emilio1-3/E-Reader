@@ -20,6 +20,7 @@ export function useRoom({
 	const [messages, setMessages] = useState([]);
 	const [loaded, setLoaded] = useState(false);
 	const [livePartner, setLivePartner] = useState(null);
+	const [roomEnded, setRoomEnded] = useState(false);
 	const [activePartnerId, setActivePartnerId] = useState(
 		seedPartnerUserId || null,
 	);
@@ -33,6 +34,9 @@ export function useRoom({
 	useEffect(() => {
 		if (!roomId || !myUserId) return;
 		return subscribeToRoom(roomId, (roomData) => {
+			// Room doc gone: the host ended the room.
+			if (!roomData) { setRoomEnded(true); return; }
+			setRoomEnded(false);
 			const hostId = roomData.hostId || null;
 			const hostName = roomData.hostName || null;
 			const partnerId = roomData.partnerId || null;
@@ -130,5 +134,6 @@ export function useRoom({
 		sendMessage,
 		loaded,
 		livePartner,
+		roomEnded,
 	};
 }

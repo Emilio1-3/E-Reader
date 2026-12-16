@@ -1,5 +1,5 @@
 // src/screens/ReadPage.jsx
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useEffectEvent } from 'react';
 import * as pdfjs from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { useApp } from '../App';
@@ -1950,7 +1950,7 @@ export default function ReaderPage() {
 		return () => { alive = false; };
 	}, [roomId]);
 
-	const { myPage, partnerPage, messages, savePage, sendMessage: firebaseSend, loaded, livePartner } = useRoom({
+	const { myPage, partnerPage, messages, savePage, sendMessage: firebaseSend, loaded, livePartner, roomEnded } = useRoom({
 		roomId, myUserId: userId, partnerUserId: partner?.userId && partner.userId !== 'pending' ? partner.userId : null, myName: name, myColor: color,
 	});
 
@@ -1998,6 +1998,34 @@ export default function ReaderPage() {
 		haptic(6);
 		setTimeout(() => setTurnDir(null), 300);
 	}, [totalPages, savePage]);
+
+	// ── End Room (host only) ──
+	// Confirmation comes from <EndRoomDialog>. On success, navigate('home') clears
+	// the session and page like the other screens do.
+	const [endError, setEndError] = useState('');
+	const handleEndRoom = async () => {
+		setShowEndDialog(false);
+		if (!_amHost || ending || !roomId) return;
+		setEnding(true);
+		setEndError('');
+		try {
+			await deleteRoom(roomId);
+			navigate('home');
+		} catch (e) {
+			console.error('End room failed:', e);
+			setEndError("Couldn't end the room. Check your connection and try again.");
+			setEnding(false);
+		}
+	};
+
+	// Partner (or a stale session): the room doc is gone, so leave after a moment.
+	const showRoomEnded = roomEnded && !ending;
+	const goHome = useEffectEvent(() => navigate('home'));
+	useEffect(() => {
+		if (!showRoomEnded) return;
+		const t = setTimeout(goHome, 3500);
+		return () => clearTimeout(t);
+	}, [showRoomEnded]);
 
 	const syncToPartner = () => { goToPage(partnerPage + 1); setSyncFlash(true); setTimeout(() => setSyncFlash(false), 2000); };
 
@@ -2055,11 +2083,30 @@ export default function ReaderPage() {
 		);
 	}
 
+	if (showRoomEnded) {
+		return (
+			<div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--paper)', gap: '1rem', flexDirection: 'column', padding: '2rem', textAlign: 'center' }}>
+				<div style={{ fontSize: '2rem' }}>📕</div>
+				<p style={{ fontFamily: "'Lora', serif", fontSize: '1.2rem', fontWeight: 700, color: 'var(--ink)' }}>
+					{_amHost ? 'This room has ended' : 'The host ended this room'}
+				</p>
+				<p style={{ color: 'var(--ink-faint)', fontStyle: 'italic', fontSize: '0.88rem' }}>Taking you back home…</p>
+				<button onClick={() => navigate('home')} style={{ color: 'var(--amber)', fontWeight: 600, border: '1.5px solid var(--amber)', borderRadius: 100, padding: '0.5rem 1.25rem', background: 'none', cursor: 'pointer' }}>← Go Home now</button>
+			</div>
+		);
+	}
+
 	return (
 		<div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--paper)', overflow: 'hidden' }}>
 			{showEndDialog && <EndRoomDialog onConfirm={handleEndRoom} onCancel={() => setShowEndDialog(false)} />}
 			{jumpOpen && <JumpModal currentPage={currentPage} totalPages={totalPages} onJump={p => goToPage(p)} onClose={() => setJumpOpen(false)} />}
 			<FloatingReactions items={floatingReactions} />
+			{endError && (
+				<div role="alert" style={{ background: '#fdf0ee', borderBottom: '1px solid #e8a090', color: '#c0392b', padding: '6px 1rem', fontSize: '0.78rem', fontWeight: 600, flexShrink: 0, zIndex: 30, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+					<span style={{ flex: 1 }}>⚠️ {endError}</span>
+					<button onClick={() => setEndError('')} aria-label="Dismiss" style={{ color: '#c0392b', fontWeight: 700, cursor: 'pointer' }}>✕</button>
+				</div>
+			)}
 			{!isOnline && <div className="offline-banner" style={{ background: '#e05c4a', color: '#fff', padding: '6px 1rem', textAlign: 'center', fontSize: '0.75rem', fontWeight: 600, flexShrink: 0, zIndex: 30 }}>📡 No internet — sync paused</div>}
 
 			{/* Top bar */}
