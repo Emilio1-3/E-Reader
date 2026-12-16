@@ -15,9 +15,12 @@ export function AuthProvider({ children }) {
 	const [user,    setUser]    = useState(null);
 	const [profile, setProfile] = useState(null);
 	const [loading, setLoading] = useState(true);
+	const [error,   setError]   = useState(null);
 
-	useEffect(() => {
-		const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
+	// Runs for every auth change and for retry(). Never leaves loading stuck on true.
+	const handleAuthUser = useCallback(async (firebaseUser) => {
+		setError(null);
+		try {
 			if (firebaseUser) {
 				setUser(firebaseUser);
 				// upsertUser will NOT overwrite color on existing users
@@ -33,10 +36,20 @@ export function AuthProvider({ children }) {
 				setUser(null);
 				setProfile(null);
 			}
+		} catch (err) {
+			console.error('Failed to load profile:', err);
+			setError(err);
+		} finally {
 			setLoading(false);
-		});
-		return unsub;
+		}
 	}, []);
+
+	useEffect(() => onAuthStateChanged(auth, handleAuthUser), [handleAuthUser]);
+
+	const retry = useCallback(() => {
+		setLoading(true);
+		return handleAuthUser(auth.currentUser);
+	}, [handleAuthUser]);
 
 	const signInWithGoogle = useCallback(async () => {
 		await signInWithPopup(auth, googleProvider);
@@ -64,8 +77,8 @@ export function AuthProvider({ children }) {
 	}, []);
 
 	const value = useMemo(
-		() => ({ user, profile, loading, signInWithGoogle, signOut, updateProfile }),
-		[user, profile, loading, signInWithGoogle, signOut, updateProfile],
+		() => ({ user, profile, loading, error, retry, signInWithGoogle, signOut, updateProfile }),
+		[user, profile, loading, error, retry, signInWithGoogle, signOut, updateProfile],
 	);
 
 	return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

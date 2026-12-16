@@ -13,7 +13,7 @@ const SESSION_KEY = "pageturn_session";
 const PAGE_KEY    = "pageturn_page";
 
 export default function App() {
-  const { user, profile, loading } = useAuth();
+  const { user, profile, loading, error: authError, retry } = useAuth();
 
   const [page, setPage] = useState(() => {
     try { return sessionStorage.getItem(PAGE_KEY) || "home"; } catch { return "home"; }
@@ -72,6 +72,18 @@ export default function App() {
           Page<em style={{ fontStyle:"italic", color:"var(--amber)" }}>Turn</em>
         </h1>
         <div style={{ width:28, height:28, border:"3px solid var(--paper-deep)", borderTopColor:"var(--amber)", borderRadius:"50%", animation:"spin 0.8s linear infinite" }} />
+      </div>
+    );
+  }
+
+  if (authError) {
+    return (
+      <div style={{ minHeight:"100vh", background:"var(--paper)", display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", gap:"1rem", padding:"2rem", textAlign:"center", fontFamily:"'Lora', Georgia, serif" }}>
+        <h1 style={{ fontSize:"1.4rem", fontWeight:700, color:"var(--ink)" }}>Couldn't load your profile</h1>
+        <p style={{ color:"var(--ink-faint)", fontSize:"0.9rem" }}>Check your connection and try again.</p>
+        <button onClick={retry} style={{ color:"#fff", background:"var(--amber)", fontWeight:600, borderRadius:100, padding:"0.6rem 1.5rem", cursor:"pointer" }}>
+          Retry
+        </button>
       </div>
     );
   }
