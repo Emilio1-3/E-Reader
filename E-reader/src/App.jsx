@@ -40,7 +40,7 @@ export default function App() {
         color:  profile?.color       || s.color          || "#c2783a",
       }));
     }
-  }, [user?.uid, profile?.displayName]);
+  }, [user?.uid, profile?.displayName, profile?.color]);
 
   const setSession = (updater) => {
     setSessionState(prev => {

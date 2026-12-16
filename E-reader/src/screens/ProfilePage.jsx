@@ -33,7 +33,7 @@ function Field({ label, value, onChange, placeholder, type = "text", disabled })
 
 export default function ProfilePage() {
   const { navigate, profile, user } = useApp();
-  const { updateUserProfile, signOut } = useAuth();
+  const { updateProfile, signOut } = useAuth();
 
   const [displayName, setDisplayName] = useState(profile?.displayName || user?.displayName || "");
   const [color,       setColor]       = useState(profile?.color || "#c2783a");
@@ -45,7 +45,7 @@ export default function ProfilePage() {
     if (!displayName.trim()) return setError("Name cannot be empty.");
     setError(""); setSaving(true);
     try {
-      await updateUserProfile({ displayName: displayName.trim(), color });
+      await updateProfile({ displayName: displayName.trim(), color });
       setSaved(true);
       setTimeout(() => setSaved(false), 2500);
     } catch (err) {
