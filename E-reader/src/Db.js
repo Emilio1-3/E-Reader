@@ -8,7 +8,7 @@ import {
 	collection,
 	query,
 	orderBy,
-	limit,
+	limitToLast,
 	onSnapshot,
 	serverTimestamp,
 	writeBatch,
@@ -275,7 +275,7 @@ export function subscribeToMessages({ roomId, onChange }) {
 	const q = query(
 		collection(db, 'rooms', roomId, 'messages'),
 		orderBy('ts', 'asc'),
-		limit(100),
+		limitToLast(100), // newest 100, still in ascending order
 	);
 	return onSnapshot(q, (snapshot) => {
 		const msgs = snapshot.docs.map((d) => ({
