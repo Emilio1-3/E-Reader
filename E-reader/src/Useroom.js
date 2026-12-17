@@ -6,6 +6,8 @@ import {
 	subscribeToRoom,
 	updateMyRoomName,
 	getUserCached,
+	setTyping,
+	setMyReaction,
 	saveProgress,
 	sendMessage as dbSendMessage,
 } from './Db';
@@ -32,6 +34,17 @@ export function useRoom({
 	);
 
 	const saveTimer = useRef(null);
+
+	// "Partner is typing": shown for 5 s after each new typingAt from the
+	// partner (local timer, no clock comparison).
+	const [partnerTyping, setPartnerTyping] = useState(false);
+	const typingTimerRef = useRef(null);
+	const lastPartnerTypingAt = useRef(null);
+	const hidePartnerTyping = useCallback(() => {
+		clearTimeout(typingTimerRef.current);
+		setPartnerTyping(false);
+	}, []);
+	useEffect(() => () => clearTimeout(typingTimerRef.current), []);
 	const nameCheckedRef = useRef(false);
 	const myNameRef = useRef(myName);
 	useEffect(() => { myNameRef.current = myName; }, [myName]);
@@ -110,16 +123,36 @@ export function useRoom({
 				setPartnerPage(pp);
 				setLoaded(true);
 			},
+			onPartnerTyping: (typingAt, isFirst) => {
+				const previous = lastPartnerTypingAt.current;
+				lastPartnerTypingAt.current = typingAt;
+				if (isFirst) return; // ignore the value present when we subscribe
+				if (typingAt === null) { hidePartnerTyping(); return; }
+				if (typingAt !== previous) {
+					setPartnerTyping(true);
+					clearTimeout(typingTimerRef.current);
+					typingTimerRef.current = setTimeout(() => setPartnerTyping(false), 5000);
+				}
+			},
 		});
 
 		return unsub;
-	}, [roomId, myUserId, activePartnerId]);
+	}, [roomId, myUserId, activePartnerId, hidePartnerTyping]);
 
 	// ── 3. Subscribe to messages ─────────────────────────────────────────────────
+	// A new message from the other reader hides their typing indicator at once.
 	useEffect(() => {
 		if (!roomId) return;
-		return subscribeToMessages({ roomId, onChange: setMessages });
-	}, [roomId]);
+		let seen = null;
+		return subscribeToMessages({
+			roomId,
+			onChange: (msgs) => {
+				if (seen && msgs.some((m) => m.userId !== myUserId && !seen.has(m.id))) hidePartnerTyping();
+				seen = new Set(msgs.map((m) => m.id));
+				setMessages(msgs);
+			},
+		});
+	}, [roomId, myUserId, hidePartnerTyping]);
 
 	// ── 4. Load each sender's user record once (for name/colour) ───────────────
 	const senderIds = useMemo(() => {
@@ -179,21 +212,52 @@ export function useRoom({
 		[roomId, myUserId],
 	);
 
+	// ── My typing state (written to my progress doc) ────────────────────────────
+	// typingAt is written at most once every 3 s while typing, and set back to
+	// null on send, when the box is cleared, or when the chat closes.
+	const lastTypingWrite = useRef(0);
+	const notifyTyping = useCallback(() => {
+		if (!roomId || !myUserId) return;
+		const now = Date.now();
+		if (now - lastTypingWrite.current < 3000) return;
+		lastTypingWrite.current = now;
+		setTyping({ roomId, userId: myUserId, typing: true }).catch((e) => console.warn('typing:', e));
+	}, [roomId, myUserId]);
+	const stopTyping = useCallback(() => {
+		if (!roomId || !myUserId || lastTypingWrite.current === 0) return;
+		lastTypingWrite.current = 0;
+		setTyping({ roomId, userId: myUserId, typing: false }).catch((e) => console.warn('typing:', e));
+	}, [roomId, myUserId]);
+
 	// ── Send message ─────────────────────────────────────────────────────────────
+	// Returns the write's promise so the chat can mark a failed send.
 	const sendMessage = useCallback(
-		(text, page, replyTo = null) => {
-			if (!roomId || !myUserId) return;
-			dbSendMessage({
+		(text, page, replyTo, clientId) => {
+			if (!roomId || !myUserId) return Promise.reject(new Error('Not in a room'));
+			stopTyping();
+			return dbSendMessage({
 				roomId,
+				clientId,
 				userId: myUserId,
 				name: myName,
 				color: myColor,
 				text,
 				page,
 				replyTo,
-			}).catch(console.error);
+			});
 		},
-		[roomId, myUserId, myName, myColor],
+		[roomId, myUserId, myName, myColor, stopTyping],
+	);
+
+	// ── Reactions: stored on the message as reactions.<uid> = [emoji, ...] ───────
+	const toggleReaction = useCallback(
+		(messageId, emoji, on) => {
+			if (!roomId || !myUserId) return;
+			setMyReaction({ roomId, messageId, userId: myUserId, emoji, on }).catch((e) =>
+				console.error('Reaction failed:', e),
+			);
+		},
+		[roomId, myUserId],
 	);
 
 	return {
@@ -205,5 +269,9 @@ export function useRoom({
 		loaded,
 		livePartner: resolvedPartner,
 		roomEnded,
+		partnerTyping,
+		notifyTyping,
+		stopTyping,
+		toggleReaction,
 	};
 }

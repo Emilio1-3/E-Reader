@@ -253,23 +253,117 @@ function useWakeLock() {
 	}, []);
 }
 
-// ─── Hook: pinch zoom ────────────────────────────────────────────────────────
-function usePinchZoom(enabled) {
+// ─── Hook: pinch zoom (1x–3x) ────────────────────────────────────────────────
+// Two-finger pinch on the page container. While the fingers move, the page
+// stage is scaled with a CSS transform (cheap). 150 ms after the gesture ends
+// the new zoom is committed and <PdfPage> re-renders the page sharply.
+// One-finger drags are left to the browser, so a zoomed page pans natively.
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 3;
+const IDENTITY = { s: 1, tx: 0, ty: 0 };
+
+function usePinchZoom({ enabled, ready, scrollRef, stageRef }) {
 	const [zoom, setZoom] = useState(1);
-	const lastDist = useRef(null);
-	const pStart = useCallback((e) => {
-		if (!enabled || e.touches.length !== 2) return;
-		lastDist.current = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-	}, [enabled]);
-	const pMove = useCallback((e) => {
-		if (!enabled || e.touches.length !== 2 || lastDist.current === null) return;
-		const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-		setZoom(z => Math.min(3, Math.max(0.8, z * (d / lastDist.current))));
-		lastDist.current = d;
-	}, [enabled]);
-	const pEnd = useCallback(() => { lastDist.current = null; }, []);
-	const resetZoom = useCallback(() => setZoom(1), []);
-	return { zoom, resetZoom, pinchHandlers: { onTouchStart: pStart, onTouchMove: pMove, onTouchEnd: pEnd } };
+	const zoomRef = useRef(1);
+	const transformRef = useRef(IDENTITY);
+	const commitTimer = useRef(null);
+
+	const commitZoom = useCallback((z) => {
+		zoomRef.current = z;
+		setZoom(z);
+	}, []);
+	const resetZoom = useCallback(() => {
+		clearTimeout(commitTimer.current);
+		commitZoom(1);
+	}, [commitZoom]);
+
+	useEffect(() => {
+		const el = scrollRef.current;
+		if (!enabled || !ready || !el) return;
+		let pinch = null;
+		const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+		const mid = (t) => ({ x: (t[0].clientX + t[1].clientX) / 2, y: (t[0].clientY + t[1].clientY) / 2 });
+		const paint = () => {
+			const { s, tx, ty } = transformRef.current;
+			if (stageRef.current) stageRef.current.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
+		};
+		// Drop the transform but keep the page where it appears (scroll instead).
+		const flatten = () => {
+			const stage = stageRef.current;
+			if (!stage) return;
+			const before = stage.getBoundingClientRect();
+			stage.style.transform = '';
+			transformRef.current = IDENTITY;
+			const after = stage.getBoundingClientRect();
+			el.scrollLeft += after.left - before.left;
+			el.scrollTop += after.top - before.top;
+		};
+
+		const onStart = (e) => {
+			if (e.touches.length !== 2 || !stageRef.current) return;
+			clearTimeout(commitTimer.current);
+			const { s, tx, ty } = transformRef.current;
+			const rect = stageRef.current.getBoundingClientRect();
+			const m = mid(e.touches);
+			pinch = {
+				d0: dist(e.touches), s0: s,
+				left: rect.left - tx, top: rect.top - ty, // stage position without the transform
+				qx: (m.x - rect.left) / s, qy: (m.y - rect.top) / s, // page point under the fingers
+			};
+		};
+		const onMove = (e) => {
+			if (!pinch || e.touches.length !== 2) return;
+			e.preventDefault(); // two-finger gestures are ours, not the browser's
+			const z = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoomRef.current * pinch.s0 * (dist(e.touches) / pinch.d0)));
+			const s = z / zoomRef.current;
+			const m = mid(e.touches);
+			transformRef.current = { s, tx: m.x - pinch.left - s * pinch.qx, ty: m.y - pinch.top - s * pinch.qy };
+			paint();
+		};
+		const onEnd = (e) => {
+			if (!pinch || e.touches.length >= 2) return;
+			pinch = null;
+			commitTimer.current = setTimeout(() => {
+				const target = zoomRef.current * transformRef.current.s;
+				if (Math.abs(target - zoomRef.current) < 0.01) flatten(); // only moved, no zoom change
+				else commitZoom(target); // <PdfPage> re-renders and flattens
+			}, 150);
+		};
+
+		el.addEventListener('touchstart', onStart, { passive: true });
+		el.addEventListener('touchmove', onMove, { passive: false });
+		el.addEventListener('touchend', onEnd, { passive: true });
+		el.addEventListener('touchcancel', onEnd, { passive: true });
+		return () => {
+			clearTimeout(commitTimer.current);
+			el.removeEventListener('touchstart', onStart);
+			el.removeEventListener('touchmove', onMove);
+			el.removeEventListener('touchend', onEnd);
+			el.removeEventListener('touchcancel', onEnd);
+		};
+	}, [enabled, ready, scrollRef, stageRef, commitZoom]);
+
+	return { zoom, zoomRef, transformRef, resetZoom };
+}
+
+// Window size, updated 200 ms after the last resize / rotation.
+function useViewportSize(delay = 200) {
+	const [size, setSize] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
+	useEffect(() => {
+		let t;
+		const onResize = () => {
+			clearTimeout(t);
+			t = setTimeout(() => setSize({ w: window.innerWidth, h: window.innerHeight }), delay);
+		};
+		window.addEventListener('resize', onResize);
+		window.addEventListener('orientationchange', onResize);
+		return () => {
+			clearTimeout(t);
+			window.removeEventListener('resize', onResize);
+			window.removeEventListener('orientationchange', onResize);
+		};
+	}, [delay]);
+	return size;
 }
 
 function useSwipe(onSwipeLeft, onSwipeRight, { threshold = 50, maxVertical = 80 } = {}) {
@@ -278,7 +372,7 @@ function useSwipe(onSwipeLeft, onSwipeRight, { threshold = 50, maxVertical = 80 
 	const swiping = useRef(false);
 
 	const onTouchStart = useCallback((e) => {
-		if (e.touches.length !== 1) return;
+		if (e.touches.length !== 1) { swiping.current = false; return; } // pinch, not a swipe
 		startX.current = e.touches[0].clientX;
 		startY.current = e.touches[0].clientY;
 		swiping.current = true;
@@ -309,87 +403,103 @@ function useSwipe(onSwipeLeft, onSwipeRight, { threshold = 50, maxVertical = 80 
 }
 
 // ─── PDF Canvas Renderer ──────────────────────────────────────────────────────
-function PdfPage({ pdfDoc, pageNum, zoom = 1, themeClass }) {
+// Keeps canvases under ~16 M pixels: mobile browsers refuse larger ones.
+const MAX_CANVAS_PIXELS = 16_000_000;
+
+function PdfPage({ pdfDoc, pageNum, zoom = 1, themeClass, scrollRef, stageRef, transformRef }) {
 	const canvasRef = useRef(null);
 	const renderRef = useRef(null);
+	const viewport = useViewportSize(200); // re-render on resize / rotation
+	const isMob = viewport.w <= 768;
 
 	useEffect(() => {
 		if (!pdfDoc || !canvasRef.current) return;
 		let cancelled = false;
-		if (renderRef.current) {
-			renderRef.current.cancel();
-			renderRef.current = null;
-		}
+		// Never let two pdf.js renders run for this canvas.
+		renderRef.current?.cancel();
+		renderRef.current = null;
 
 		pdfDoc.getPage(pageNum).then((page) => {
 			if (cancelled || !canvasRef.current) return;
-			const container = canvasRef.current.parentElement;
-			const isMob = window.innerWidth <= 768;
-
-			const containerWidth = container ? container.clientWidth : window.innerWidth;
-			const availableHeight = isMob
-				? window.innerHeight - 48 - 74
-				: window.innerHeight - 48;
-
-			const dpr = Math.min(window.devicePixelRatio || 1, 3);
+			const canvas = canvasRef.current;
+			const scroller = scrollRef?.current;
+			const stage = stageRef?.current;
+			const containerWidth = scroller ? scroller.clientWidth : viewport.w;
+			const availableHeight = isMob ? viewport.h - 48 - 74 : viewport.h - 48;
 
 			const baseVp = page.getViewport({ scale: 1 });
+			const fit = isMob
+				? Math.min(availableHeight / baseVp.height, containerWidth / baseVp.width)
+				: Math.min((containerWidth - 48) / baseVp.width, 1.8);
+			const cssScale = fit * zoom;
+			const cssW = baseVp.width * cssScale;
+			const cssH = baseVp.height * cssScale;
 
-			let cssScale;
-			if (isMob) {
-				const scaleByHeight = availableHeight / baseVp.height;
-				const scaleByWidth = containerWidth / baseVp.width;
-				cssScale = Math.min(scaleByHeight, scaleByWidth) * zoom;
-			} else {
-				cssScale = Math.min((containerWidth - 48) / baseVp.width, 1.8) * zoom;
+			let dpr = Math.min(window.devicePixelRatio || 1, 3);
+			const pixels = cssW * cssH * dpr * dpr;
+			if (pixels > MAX_CANVAS_PIXELS) dpr *= Math.sqrt(MAX_CANVAS_PIXELS / pixels);
+			const vp = page.getViewport({ scale: cssScale * dpr });
+
+			// 1. Take the new size now (old pixels stretched meanwhile), drop any
+			//    pinch transform, and scroll so the page stays where it appeared.
+			const before = stage?.getBoundingClientRect();
+			if (stage) stage.style.transform = '';
+			if (transformRef) transformRef.current = IDENTITY;
+			canvas.style.width = `${cssW}px`;
+			canvas.style.height = `${cssH}px`;
+			if (before && scroller) {
+				const after = stage.getBoundingClientRect();
+				scroller.scrollLeft += after.left - before.left;
+				scroller.scrollTop += after.top - before.top;
 			}
 
-			const physicalScale = cssScale * dpr;
-
-			const vp = page.getViewport({ scale: physicalScale });
-			const canvas = canvasRef.current;
-
-			canvas.width = vp.width;
-			canvas.height = vp.height;
-			canvas.style.width = `${vp.width / dpr}px`;
-			canvas.style.height = `${vp.height / dpr}px`;
-
-			const ctx = canvas.getContext('2d');
-			const task = page.render({ canvasContext: ctx, viewport: vp });
+			// 2. Render sharply off-screen, then copy in one step (no blank flash).
+			const off = document.createElement('canvas');
+			off.width = Math.floor(vp.width);
+			off.height = Math.floor(vp.height);
+			const task = page.render({ canvasContext: off.getContext('2d'), viewport: vp });
 			renderRef.current = task;
-			task.promise.catch((e) => {
-				if (e?.name !== 'RenderingCancelledException') console.error(e);
-			});
+			task.promise
+				.then(() => {
+					if (cancelled || !canvasRef.current) return;
+					canvas.width = off.width;
+					canvas.height = off.height;
+					canvas.getContext('2d').drawImage(off, 0, 0);
+					off.width = 0; // free the off-screen bitmap
+					off.height = 0;
+				})
+				.catch((e) => {
+					if (e?.name !== 'RenderingCancelledException') console.error(e);
+				});
 		});
 
 		return () => {
 			cancelled = true;
-			if (renderRef.current) {
-				renderRef.current.cancel();
-				renderRef.current = null;
-			}
+			renderRef.current?.cancel();
+			renderRef.current = null;
 		};
-	}, [pdfDoc, pageNum]);
-
-	const isMob = typeof window !== 'undefined' && window.innerWidth <= 768;
+	}, [pdfDoc, pageNum, zoom, viewport, isMob, scrollRef, stageRef, transformRef]);
 
 	return (
 		<div
 			className={themeClass || ''}
 			style={{
 				display: 'flex',
-				justifyContent: 'center',
 				padding: isMob ? '6px 0 0 0' : '1.5rem 1.5rem 2rem',
 			}}>
-			<canvas
-				ref={canvasRef}
-				style={{
-					display: 'block',
-					maxWidth: '100%',
-					boxShadow: isMob ? 'none' : '0 4px 32px rgba(26,18,8,0.13)',
-					borderRadius: isMob ? 0 : 4,
-				}}
-			/>
+			{/* margin: auto centres the page, and unlike justify-content keeps a
+			    zoomed page that is wider than the screen fully scrollable. */}
+			<div ref={stageRef} style={{ margin: '0 auto', transformOrigin: '0 0', willChange: 'transform' }}>
+				<canvas
+					ref={canvasRef}
+					style={{
+						display: 'block',
+						maxWidth: zoom > 1 ? 'none' : '100%',
+						boxShadow: isMob ? 'none' : '0 4px 32px rgba(26,18,8,0.13)',
+						borderRadius: isMob ? 0 : 4,
+					}}
+				/>
+			</div>
 		</div>
 	);
 }
@@ -889,7 +999,7 @@ function EmojiPicker({ onSelect, onClose }) {
 }
 
 // ─── SwipeableMessage ─────────────────────────────────────────────────────────
-function SwipeableMessage({ msg, isMe, isLast, myUserId, allMessages, reactions, onReply, onReact, onContextMenu, partnerColor }) {
+function SwipeableMessage({ msg, isMe, isLast, myUserId, allMessages, reactions, onReply, onReact, onContextMenu, partnerColor, onRetry, onRemove }) {
 	const [swipeDx, setSwipeDx] = useState(0);
 	const [hinted, setHinted] = useState(false);
 	const swipeStartX = useRef(null);
@@ -1070,9 +1180,17 @@ function SwipeableMessage({ msg, isMe, isLast, myUserId, allMessages, reactions,
 							</span>
 						)}
 						{/* Sending indicator for optimistic messages */}
-						{isMe && msg._pending && (
+						{isMe && msg._pending && !msg._failed && (
 							<span style={{ fontSize: '0.6rem', color: 'var(--ink-faint)', fontStyle: 'italic' }}>sending…</span>
 						)}
+					</div>
+				)}
+
+				{isMe && msg._failed && (
+					<div role="alert" style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', paddingInline: '0.25rem', fontSize: '0.65rem' }}>
+						<span style={{ color: '#c0392b', fontWeight: 700 }}>⚠️ Not sent</span>
+						<button onClick={() => onRetry(msg.clientId)} style={{ color: 'var(--amber)', fontWeight: 700, cursor: 'pointer', textDecoration: 'underline' }}>Retry</button>
+						<button onClick={() => onRemove(msg.clientId)} style={{ color: 'var(--ink-faint)', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline' }}>Remove</button>
 					</div>
 				)}
 			</div>
@@ -1097,34 +1215,47 @@ function TypingBubble({ partner }) {
 }
 
 // ─── Chat Sidebar ─────────────────────────────────────────────────────────────
-function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose, isMobile, bookTitle, myName, myColor }) {
+function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose, isMobile, bookTitle, myName, myColor, partnerTyping, onTyping, onTypingStop, onReact }) {
 	const [text, setText] = useState('');
 	const [emojiOpen, setEmojiOpen] = useState(false);
 	const [replyTo, setReplyTo] = useState(null);
-	const [reactions, setReactions] = useState({});
 	const [popup, setPopup] = useState(null);
 	const [inputOffset, setInputOffset] = useState(0);
-	const [partnerTyping, setPartnerTyping] = useState(false);
 	const [readUpTo, setReadUpTo] = useState(null);
 
-	// ── Optimistic messages: shown instantly by sender, dropped once Firebase echoes back ──
+	// ── Optimistic messages: shown instantly by sender, replaced by the server
+	//    copy with the same clientId. A failed send stays, marked "Not sent".
 	const [pendingMessages, setPendingMessages] = useState([]);
 
 	const endRef = useRef();
 	const inputRef = useRef();
 	const prevPartnerMsgCount = useRef(0);
 
-	// Merge Firebase messages with pending optimistic ones.
-	// A pending message is dropped once a real message from the same user
-	// with the same text arrives within a 10-second window.
+	// Merge Firebase messages with the pending ones not yet echoed back.
+	// Old messages without a clientId are simply shown as they are.
+	const serverClientIds = new Set(messages.map((m) => m.clientId).filter(Boolean));
 	const allMessages = [
 		...messages,
-		...pendingMessages.filter(
-			(p) => !messages.some(
-				(m) => m.userId === myUserId && m.text === p.text && Math.abs(m.ts - p.ts) < 10000,
-			),
-		),
+		...pendingMessages.filter((p) => !serverClientIds.has(p.clientId)),
 	];
+
+	// Reactions come from each message doc: reactions: { <uid>: [emoji, ...] }.
+	// Shaped as { [msgId]: { [emoji]: { count, users } } } for the bubbles.
+	const reactions = {};
+	for (const m of messages) {
+		const byEmoji = {};
+		for (const [uid, emojis] of Object.entries(m.reactions || {})) {
+			for (const e of emojis || []) {
+				byEmoji[e] = byEmoji[e] || { count: 0, users: [] };
+				byEmoji[e].count++;
+				byEmoji[e].users.push(uid);
+			}
+		}
+		if (Object.keys(byEmoji).length) reactions[m.id] = byEmoji;
+	}
+
+	// Closing the chat clears my "typing" state.
+	useEffect(() => () => onTypingStop(), [onTypingStop]);
 
 	useEffect(() => {
 		endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -1135,7 +1266,6 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 	useEffect(() => {
 		const partnerMsgs = messages.filter(m => m.userId !== myUserId);
 		if (partnerMsgs.length > prevPartnerMsgCount.current) {
-			setPartnerTyping(false);
 			const last = partnerMsgs[partnerMsgs.length - 1];
 			if (last) setReadUpTo(last.id);
 		}
@@ -1162,6 +1292,23 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 		el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight, 120) + 'px';
 	}, [text]);
 
+	// Send (or re-send) a pending message; on failure mark it "Not sent".
+	const setPendingFailed = (clientId, failed) =>
+		setPendingMessages(prev => prev.map(p => (p.clientId === clientId ? { ...p, _failed: failed } : p)));
+	const deliver = (p) => {
+		onSend(p.text, p.replyTo, p.clientId).catch((err) => {
+			console.error('Message not sent:', err);
+			setPendingFailed(p.clientId, true);
+		});
+	};
+	const retrySend = (clientId) => {
+		const p = pendingMessages.find(m => m.clientId === clientId);
+		if (!p) return;
+		setPendingFailed(clientId, false);
+		deliver(p);
+	};
+	const removePending = (clientId) => setPendingMessages(prev => prev.filter(p => p.clientId !== clientId));
+
 	const send = () => {
 		if (!text.trim()) return;
 
@@ -1170,8 +1317,10 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 		const pendingText = text.trim();
 
 		// ── Add optimistic message so sender sees it (with replyTo) immediately ──
+		const clientId = crypto.randomUUID();
 		const optimistic = {
-			id: `pending-${Date.now()}-${Math.random()}`,
+			id: `pending-${clientId}`,
+			clientId,
 			userId: myUserId,
 			name: myName || 'You',
 			color: myColor,
@@ -1183,7 +1332,7 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 		};
 		setPendingMessages(prev => [...prev, optimistic]);
 
-		onSend(pendingText, pendingReply);
+		deliver(optimistic);
 		setText('');
 		setReplyTo(null);
 		setEmojiOpen(false);
@@ -1191,22 +1340,12 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 		setTimeout(() => inputRef.current?.focus(), 10);
 	};
 
+
 	const toggleReaction = (msgId, emoji) => {
-		setReactions(r => {
-			const msgR = { ...(r[msgId] || {}) };
-			const existing = msgR[emoji] || { count: 0, users: [] };
-			const alreadyReacted = existing.users.includes(myUserId);
-			if (alreadyReacted) {
-				const users = existing.users.filter(u => u !== myUserId);
-				if (users.length === 0) {
-					const next = { ...msgR }; delete next[emoji]; return { ...r, [msgId]: next };
-				}
-				return { ...r, [msgId]: { ...msgR, [emoji]: { count: users.length, users } } };
-			} else {
-				const users = [...existing.users, myUserId];
-				return { ...r, [msgId]: { ...msgR, [emoji]: { count: users.length, users } } };
-			}
-		});
+		const msg = messages.find(m => m.id === msgId);
+		if (!msg) return; // not on the server yet (pending), nothing to react to
+		const iMine = (msg.reactions?.[myUserId] || []).includes(emoji);
+		onReact(msgId, emoji, !iMine);
 		haptic(5);
 	};
 
@@ -1293,6 +1432,8 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 							partnerColor={partner.color}
 							onReply={setReplyTo}
 							onReact={toggleReaction}
+							onRetry={retrySend}
+							onRemove={removePending}
 							onContextMenu={e => { e.preventDefault(); setPopup({ msgId: msg.id, x: e.clientX, y: e.clientY }); }}
 						/>
 					);
@@ -1342,7 +1483,10 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 					<textarea
 						ref={inputRef}
 						value={text}
-						onChange={e => setText(e.target.value)}
+						onChange={e => {
+							setText(e.target.value);
+							if (e.target.value.trim()) onTyping(); else onTypingStop();
+						}}
 						onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
 						placeholder={`Message ${partner.name || 'partner'}…`}
 						rows={1}
@@ -1922,7 +2066,6 @@ export default function ReaderPage() {
 	const [theme, setTheme] = useState(0);
 	const [turnDir, setTurnDir] = useState(null);
 	const [floatingReactions, setFloatingReactions] = useState([]);
-	const { zoom, resetZoom, pinchHandlers } = usePinchZoom(isMobile);
 
 	useEffect(() => {
 		if (!roomId) return;
@@ -1947,7 +2090,7 @@ export default function ReaderPage() {
 		return () => { alive = false; };
 	}, [roomId]);
 
-	const { myPage, partnerPage, messages, savePage, sendMessage: firebaseSend, loaded, livePartner, roomEnded } = useRoom({
+	const { myPage, partnerPage, messages, savePage, sendMessage: firebaseSend, loaded, livePartner, roomEnded, partnerTyping, notifyTyping, stopTyping, toggleReaction } = useRoom({
 		roomId, myUserId: userId, partnerUserId: partner?.userId && partner.userId !== 'pending' ? partner.userId : null, myName: name, myColor: color,
 	});
 
@@ -1964,6 +2107,9 @@ export default function ReaderPage() {
 	const scrollRef = useRef();
 	const restoredRef = useRef(false);
 	const lastTapRef = useRef(0);
+	const tapRef = useRef(null); // the current touch, to tell taps from drags/pinches
+	const stageRef = useRef(null);
+	const { zoom, zoomRef, transformRef, resetZoom } = usePinchZoom({ enabled: isMobile, ready: !!pdfDoc, scrollRef, stageRef });
 
 	useEffect(() => {
 		if (loaded && !restoredRef.current) { restoredRef.current = true; const p = Math.max(1, Math.min(myPage + 1, totalPages || 9999)); setCurrentPage(p); }
@@ -2026,19 +2172,20 @@ export default function ReaderPage() {
 
 	const syncToPartner = () => { goToPage(partnerPage + 1); setSyncFlash(true); setTimeout(() => setSyncFlash(false), 2000); };
 
+	// Swipes turn pages only at 1x; when zoomed, a drag pans the page instead.
 	const handleSwipeLeft = useCallback(() => {
-		if (!isMobile || totalPages === 0) return;
+		if (!isMobile || totalPages === 0 || zoomRef.current > 1) return;
 		goToPage(currentPage + 1, 'left');
 		setSwipeHint('left');
 		setTimeout(() => setSwipeHint(null), 500);
-	}, [isMobile, totalPages, currentPage, goToPage]);
+	}, [isMobile, totalPages, currentPage, goToPage, zoomRef]);
 
 	const handleSwipeRight = useCallback(() => {
-		if (!isMobile || totalPages === 0) return;
+		if (!isMobile || totalPages === 0 || zoomRef.current > 1) return;
 		goToPage(currentPage - 1, 'right');
 		setSwipeHint('right');
 		setTimeout(() => setSwipeHint(null), 500);
-	}, [isMobile, totalPages, currentPage, goToPage]);
+	}, [isMobile, totalPages, currentPage, goToPage, zoomRef]);
 
 	const swipeHandlers = useSwipe(handleSwipeLeft, handleSwipeRight);
 
@@ -2046,6 +2193,8 @@ export default function ReaderPage() {
 		if (!isMobile) return;
 		const now = Date.now();
 		if (now - lastTapRef.current < 350) {
+			// Double-tap while zoomed: back to 1x.
+			if (zoomRef.current > 1) { resetZoom(); lastTapRef.current = 0; return; }
 			const t = e.changedTouches?.[0] || e;
 			const emoji = ['❤️','🔥','😂','🤯'][Math.floor(Math.random() * 4)];
 			const id = Date.now();
@@ -2054,14 +2203,28 @@ export default function ReaderPage() {
 			setTimeout(() => setFloatingReactions(r => r.filter(x => x.id !== id)), 1300);
 		}
 		lastTapRef.current = now;
-	}, [isMobile]);
+	}, [isMobile, zoomRef, resetZoom]);
+
+	const handleTouchStart = useCallback((e) => {
+		swipeHandlers.onTouchStart(e);
+		const t = e.touches[0];
+		if (e.touches.length === 1) tapRef.current = { x: t.clientX, y: t.clientY, multi: false };
+		else if (tapRef.current) tapRef.current.multi = true;
+	}, [swipeHandlers]);
 
 	const handleTouchEnd = useCallback((e) => {
 		swipeHandlers.onTouchEnd(e);
-		handleDoubleTap(e);
+		// Only a real tap (one finger, barely moved) counts towards a double-tap,
+		// so lifting two fingers after a pinch is not mistaken for one.
+		const tap = tapRef.current;
+		const t = e.changedTouches[0];
+		if (e.touches.length === 0 && tap && !tap.multi && Math.hypot(t.clientX - tap.x, t.clientY - tap.y) < 12) {
+			handleDoubleTap(e);
+		}
+		if (e.touches.length === 0) tapRef.current = null;
 	}, [swipeHandlers, handleDoubleTap]);
 
-	const handleSend = useCallback((text, replyTo = null) => { firebaseSend(text, currentPage - 1, replyTo); }, [firebaseSend, currentPage]);
+	const handleSend = useCallback((text, replyTo, clientId) => firebaseSend(text, currentPage - 1, replyTo ?? null, clientId), [firebaseSend, currentPage]);
 
 	const themeClass = theme === 1 ? 'theme-sepia' : theme === 2 ? 'theme-dark' : '';
 
@@ -2172,7 +2335,7 @@ export default function ReaderPage() {
 					<div
 						style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' }}
 						{...(isMobile ? {
-							onTouchStart: swipeHandlers.onTouchStart,
+							onTouchStart: handleTouchStart,
 							onTouchMove: swipeHandlers.onTouchMove,
 							onTouchEnd: handleTouchEnd,
 						} : {})}>
@@ -2187,7 +2350,7 @@ export default function ReaderPage() {
 							</div>
 						)}
 
-						<div ref={scrollRef} className="reader-scroll" style={{ flex: 1, overflowY: 'auto' }}>
+						<div ref={scrollRef} className="reader-scroll" style={{ flex: 1, overflow: 'auto', ...(isMobile ? { touchAction: 'pan-x pan-y' } : {}) }}>
 							{pdfLoading ? (
 								<div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', gap: '1rem', minHeight: 300, padding: '2rem' }}>
 									<div style={{ width: 32, height: 32, border: '3px solid var(--paper-deep)', borderTopColor: 'var(--amber)', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }} />
@@ -2209,7 +2372,7 @@ export default function ReaderPage() {
 									<button onClick={() => navigate('home')} style={{ color: 'var(--amber)', fontWeight: 600, border: '1.5px solid var(--amber)', borderRadius: 100, padding: '0.5rem 1.25rem', background: 'none', cursor: 'pointer' }}>← Go Home</button>
 								</div>
 							) : pdfDoc ? (
-								<PdfPage pdfDoc={pdfDoc} pageNum={currentPage} zoom={zoom} themeClass={themeClass} />
+								<PdfPage pdfDoc={pdfDoc} pageNum={currentPage} zoom={zoom} themeClass={themeClass} scrollRef={scrollRef} stageRef={stageRef} transformRef={transformRef} />
 							) : null}
 						</div>
 					</div>
@@ -2259,6 +2422,10 @@ export default function ReaderPage() {
 						onClose={() => setChatOpen(false)}
 						isMobile={isMobile}
 						bookTitle={bookTitle}
+						partnerTyping={partnerTyping}
+						onTyping={notifyTyping}
+						onTypingStop={stopTyping}
+						onReact={toggleReaction}
 					/>
 				)}
 

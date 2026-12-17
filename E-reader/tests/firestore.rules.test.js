@@ -18,6 +18,9 @@ import {
 	collection,
 	writeBatch,
 	serverTimestamp,
+	arrayUnion,
+	arrayRemove,
+	FieldPath,
 } from 'firebase/firestore';
 
 const HOST = 'alice';
@@ -216,6 +219,44 @@ describe('h. messages', () => {
 	});
 	it('members can read the chat', async () => {
 		await assertSucceeds(getDocs(collection(dbFor(PARTNER), 'rooms', FULL_ROOM, 'messages')));
+	});
+});
+
+describe('reactions on messages', () => {
+	const msg = (uid) => doc(dbFor(uid), 'rooms', FULL_ROOM, 'messages', 'm1');
+	it('a member can add and remove their own reaction', async () => {
+		await assertSucceeds(updateDoc(msg(PARTNER), new FieldPath('reactions', PARTNER), arrayUnion('❤️')));
+		await assertSucceeds(updateDoc(msg(PARTNER), new FieldPath('reactions', PARTNER), arrayUnion('🔥')));
+		await assertSucceeds(updateDoc(msg(PARTNER), new FieldPath('reactions', PARTNER), arrayRemove('❤️')));
+		await assertSucceeds(updateDoc(msg(HOST), new FieldPath('reactions', HOST), arrayUnion('😂')));
+	});
+	it("a member cannot change the other reader's reaction", async () => {
+		await assertSucceeds(updateDoc(msg(HOST), new FieldPath('reactions', HOST), arrayUnion('😂')));
+		await assertFails(updateDoc(msg(PARTNER), new FieldPath('reactions', HOST), arrayRemove('😂')));
+		await assertFails(updateDoc(msg(PARTNER), new FieldPath('reactions', HOST), arrayUnion('🔥')));
+		await assertFails(updateDoc(msg(PARTNER), { reactions: { [PARTNER]: ['❤️'] } })); // wipes host's too
+	});
+	it('a member cannot change the message text or userId', async () => {
+		await assertFails(updateDoc(msg(PARTNER), { text: 'edited' }));
+		await assertFails(updateDoc(msg(HOST), { userId: PARTNER }));
+		await assertFails(updateDoc(msg(PARTNER), { text: 'edited', [`reactions.${PARTNER}`]: ['❤️'] }));
+	});
+	it('a stranger cannot update a message', async () => {
+		await assertFails(updateDoc(msg(STRANGER), new FieldPath('reactions', STRANGER), arrayUnion('❤️')));
+	});
+	it('re-sending with the same clientId cannot overwrite a sent message', async () => {
+		const ref = doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'messages', 'client-123');
+		await assertSucceeds(setDoc(ref, { clientId: 'client-123', userId: PARTNER, text: 'hi' }));
+		await assertFails(setDoc(ref, { clientId: 'client-123', userId: PARTNER, text: 'hi' }));
+	});
+});
+
+describe('typing indicator', () => {
+	it('a reader can set and clear typingAt on their own progress doc only', async () => {
+		const own = doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'progress', PARTNER);
+		await assertSucceeds(setDoc(own, { typingAt: serverTimestamp() }, { merge: true }));
+		await assertSucceeds(setDoc(own, { typingAt: null }, { merge: true }));
+		await assertFails(setDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'progress', HOST), { typingAt: serverTimestamp() }, { merge: true }));
 	});
 });
 

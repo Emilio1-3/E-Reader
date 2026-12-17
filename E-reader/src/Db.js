@@ -6,7 +6,6 @@ import {
 	deleteDoc,
 	setDoc,
 	updateDoc,
-	addDoc,
 	collection,
 	query,
 	orderBy,
@@ -16,6 +15,9 @@ import {
 	writeBatch,
 	runTransaction,
 	deleteField,
+	arrayUnion,
+	arrayRemove,
+	FieldPath,
 } from 'firebase/firestore';
 import { db } from './config';
 
@@ -109,20 +111,23 @@ export async function downloadPdfChunked(roomId, totalChunks, onProgress) {
  * Create the user record, or fill in only the fields it is missing.
  * Never overwrites a value that is already stored. Runs in a transaction so it
  * cannot clobber a concurrent write (e.g. sign-up saving the chosen name/colour).
- * The email is NOT stored: any signed-in user can read user records. The UI
- * reads the user's own email from the Firebase Auth user instead.
+ * Any signed-in user can read user records, so only what other readers need
+ * is stored (displayName, color, createdAt). The email, photo URL and
+ * last-seen time are not stored; the UI reads the user's own email from the
+ * Firebase Auth user instead.
  */
-export async function upsertUser({ uid, displayName, photoURL, color }) {
+const REMOVED_USER_FIELDS = ['email', 'photoURL', 'lastSeen'];
+
+export async function upsertUser({ uid, displayName, color }) {
 	const userRef = doc(db, 'users', uid);
 	const defaults = {
 		displayName: displayName || 'Reader',
-		photoURL: photoURL || null,
 		color: color || '#c2783a',
 	};
 	await runTransaction(db, async (tx) => {
 		const snap = await tx.get(userRef);
 		if (!snap.exists()) {
-			tx.set(userRef, { ...defaults, createdAt: serverTimestamp(), lastSeen: serverTimestamp() });
+			tx.set(userRef, { ...defaults, createdAt: serverTimestamp() });
 			return;
 		}
 		const data = snap.data();
@@ -131,9 +136,11 @@ export async function upsertUser({ uid, displayName, photoURL, color }) {
 			if (data[key] === undefined || data[key] === '') missing[key] = value;
 		}
 		if (data.createdAt === undefined) missing.createdAt = serverTimestamp();
-		// Records written by older versions stored the email; remove it.
-		if (data.email !== undefined) missing.email = deleteField();
-		tx.update(userRef, { ...missing, lastSeen: serverTimestamp() });
+		// Records written by older versions stored these; remove them.
+		for (const key of REMOVED_USER_FIELDS) {
+			if (data[key] !== undefined) missing[key] = deleteField();
+		}
+		if (Object.keys(missing).length > 0) tx.update(userRef, missing);
 	});
 }
 
@@ -160,10 +167,7 @@ export function getUserCached(uid) {
 }
 
 export async function updateUser(uid, fields) {
-	await updateDoc(doc(db, 'users', uid), {
-		...fields,
-		lastSeen: serverTimestamp(),
-	});
+	await updateDoc(doc(db, 'users', uid), fields);
 }
 
 // ─── ROOMS ────────────────────────────────────────────────────────────────────
@@ -322,11 +326,25 @@ export async function saveProgress({ roomId, userId, currentPage }) {
 	);
 }
 
+/** Mark me as typing (typingAt = now) or not typing (null) on my progress doc. */
+export async function setTyping({ roomId, userId, typing }) {
+	await setDoc(
+		doc(db, 'rooms', roomId, 'progress', userId),
+		{ typingAt: typing ? serverTimestamp() : null },
+		{ merge: true },
+	);
+}
+
+/**
+ * onPartnerTyping(typingAtMillis | null, isFirstSnapshot) is called for every
+ * snapshot of the partner's progress doc.
+ */
 export function subscribeToProgress({
 	roomId,
 	myUserId,
 	partnerUserId,
 	onChange,
+	onPartnerTyping,
 }) {
 	let myPage = 0;
 	let partnerPage = 0;
@@ -340,9 +358,13 @@ export function subscribeToProgress({
 	let unsubPartner = () => {};
 	if (partnerUserId) {
 		const partnerRef = doc(db, 'rooms', roomId, 'progress', partnerUserId);
+		let firstPartnerSnap = true;
 		unsubPartner = onSnapshot(partnerRef, (snap) => {
 			if (snap.exists()) partnerPage = snap.data().currentPage ?? 0;
 			onChange({ myPage, partnerPage });
+			const typingAt = snap.exists() ? snap.data().typingAt?.toMillis?.() ?? null : null;
+			onPartnerTyping?.(typingAt, firstPartnerSnap);
+			firstPartnerSnap = false;
 		});
 	}
 
@@ -354,8 +376,13 @@ export function subscribeToProgress({
 
 // ─── MESSAGES ─────────────────────────────────────────────────────────────────
 
+/**
+ * clientId (crypto.randomUUID()) is also the document id, so retrying a send
+ * with the same clientId can never create a second copy of the message.
+ */
 export async function sendMessage({
 	roomId,
+	clientId,
 	userId,
 	name,
 	color,
@@ -363,7 +390,8 @@ export async function sendMessage({
 	page,
 	replyTo,
 }) {
-	await addDoc(collection(db, 'rooms', roomId, 'messages'), {
+	await setDoc(doc(db, 'rooms', roomId, 'messages', clientId), {
+		clientId,
 		userId,
 		name,
 		color,
@@ -381,6 +409,15 @@ export async function sendMessage({
 				}
 			: {}),
 	});
+}
+
+/** Add or remove one of my reactions on a message (reactions.<my uid>). */
+export async function setMyReaction({ roomId, messageId, userId, emoji, on }) {
+	await updateDoc(
+		doc(db, 'rooms', roomId, 'messages', messageId),
+		new FieldPath('reactions', userId),
+		on ? arrayUnion(emoji) : arrayRemove(emoji),
+	);
 }
 
 // ─── MUSIC SYNC ───────────────────────────────────────────────────────────────

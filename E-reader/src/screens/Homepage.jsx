@@ -1,5 +1,5 @@
 // src/screens/Homepage.jsx
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useSyncExternalStore } from "react";
 import { useApp } from "../App";
 import { createRoom, joinRoom, getRoom, uploadPdfChunked, setRoomBookUploaded, deleteRoom, chunkCountFor, MAX_PDF_MB } from "../Db";
 
@@ -9,6 +9,18 @@ const CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const randomId    = () => Array.from(crypto.getRandomValues(new Uint8Array(CODE_LENGTH)))
   .map(b => CODE_ALPHABET[b % CODE_ALPHABET.length]).join("");
 const MAX_CODE_ATTEMPTS = 5;
+
+// Browser online/offline state, for the upload screen only.
+const subscribeOnline = (onChange) => {
+  window.addEventListener("online", onChange);
+  window.addEventListener("offline", onChange);
+  return () => {
+    window.removeEventListener("online", onChange);
+    window.removeEventListener("offline", onChange);
+  };
+};
+const subscribeNothing = () => () => {};
+const getOnline = () => navigator.onLine;
 const randomColor = () => ["#c2783a","#6b8f71","#7a6fa0","#b5804a","#4f7fa3","#a05a6b"][Math.floor(Math.random()*6)];
 
 // ─── Shared UI ────────────────────────────────────────────────────────────────
@@ -410,6 +422,13 @@ export default function HomePage({ pendingRoomCode }) {
   const [shareBackBusy, setShareBackBusy] = useState(false);
   const [shareBackError, setShareBackError] = useState("");
 
+  // Listen to online/offline only while an upload runs. When the upload ends
+  // (or this screen unmounts) React swaps in the no-op subscription, which
+  // removes the listeners. Firestore keeps queued writes, so the upload
+  // simply resumes once the connection is back.
+  const uploading = loading && step === "upload";
+  const isOnline = useSyncExternalStore(uploading ? subscribeOnline : subscribeNothing, getOnline);
+
   // ── Upload PDF as chunks into Firestore, then create room ──
   const handleBookUploaded = async (uploadedBook) => {
     setBook(uploadedBook);
@@ -583,6 +602,11 @@ export default function HomePage({ pendingRoomCode }) {
           <div style={{ height: "100%", width: `${uploadPct}%`, background: "linear-gradient(90deg, var(--amber), var(--amber-glow))", borderRadius: 8, transition: "width 0.3s ease" }} />
         </div>
         <p style={{ color: "var(--amber)", fontSize: "0.85rem", fontWeight: 700 }}>{uploadPct}%</p>
+        {!isOnline && (
+          <div role="status" style={{ marginTop: "1rem", background: "#fdf0ee", border: "1px solid #e8a090", borderRadius: 8, padding: "0.6rem 0.9rem", color: "#c0392b", fontSize: "0.82rem" }}>
+            ⚠️ Connection lost. The upload will continue when you're back online.
+          </div>
+        )}
       </div>
     </div>
   );
