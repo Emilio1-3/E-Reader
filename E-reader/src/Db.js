@@ -377,7 +377,22 @@ export function subscribeToProgress({
 // ─── MESSAGES ─────────────────────────────────────────────────────────────────
 
 /**
- * clientId (crypto.randomUUID()) is also the document id, so retrying a send
+ * A random version-4 style id for a message. crypto.randomUUID only exists in
+ * secure contexts (HTTPS, localhost) and newer browsers, so on plain http (a
+ * phone on the local network) or an older browser build one from
+ * crypto.getRandomValues, which is available everywhere.
+ */
+export function newClientId() {
+	if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+	const b = crypto.getRandomValues(new Uint8Array(16));
+	b[6] = (b[6] & 0x0f) | 0x40; // version 4
+	b[8] = (b[8] & 0x3f) | 0x80; // variant 10xx
+	const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+	return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/**
+ * clientId (newClientId()) is also the document id, so retrying a send
  * with the same clientId can never create a second copy of the message.
  */
 export async function sendMessage({
@@ -422,18 +437,27 @@ export async function setMyReaction({ roomId, messageId, userId, emoji, on }) {
 
 // ─── MUSIC SYNC ───────────────────────────────────────────────────────────────
 
-/** Host writes current playback state; partner subscribes to follow along */
+/**
+ * Either reader writes the shared playback state after pressing a control
+ * (see src/Usespotify.js for the fields). The whole doc is replaced, so fields
+ * from older builds (position, sentAt, duration) disappear on the next write.
+ */
 export async function saveMusicState(roomId, state) {
-	await setDoc(
-		doc(db, 'rooms', roomId, 'music', 'state'),
-		{ ...state, updatedAt: serverTimestamp() },
-		{ merge: true },
-	);
+	await setDoc(doc(db, 'rooms', roomId, 'music', 'state'), {
+		...state,
+		updatedAt: serverTimestamp(),
+	});
 }
 
+/**
+ * onChange(data) with data.updatedAtMs (server time in ms). Local echoes of
+ * this client's own pending writes are skipped; the confirmed copy follows.
+ */
 export function subscribeMusicState(roomId, onChange) {
 	return onSnapshot(doc(db, 'rooms', roomId, 'music', 'state'), (snap) => {
-		if (snap.exists()) onChange(snap.data());
+		if (!snap.exists() || snap.metadata.hasPendingWrites) return;
+		const data = snap.data();
+		onChange({ ...data, updatedAtMs: data.updatedAt?.toMillis?.() ?? null });
 	});
 }
 

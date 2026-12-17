@@ -5,12 +5,24 @@ import AuthScreen  from "./screens/AuthScreen";
 import HomePage    from "./screens/Homepage";
 import ReaderPage  from "./screens/ReadPage";
 import ProfilePage from "./screens/ProfilePage";
+import { handleSpotifyRedirect } from "./Usespotify";
 
 export const AppContext = createContext(null);
 export const useApp = () => useContext(AppContext);
 
 const SESSION_KEY = "pageturn_session";
 const PAGE_KEY    = "pageturn_page";
+
+// Back from Spotify sign-in (?code=…): handled once on load, wherever the user
+// lands. The exchange runs in the background; the user goes back to the room
+// they left (even if Spotify opened a new tab), where the music panel opens.
+const spotifyReturn = handleSpotifyRedirect();
+if (spotifyReturn?.roomId) {
+  try {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(spotifyReturn));
+    sessionStorage.setItem(PAGE_KEY, "reader");
+  } catch { /* storage blocked: the app starts on the home screen instead */ }
+}
 
 export default function App() {
   const { user, profile, loading, error: authError, retry } = useAuth();

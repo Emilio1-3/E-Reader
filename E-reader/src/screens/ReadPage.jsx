@@ -8,9 +8,9 @@ import {
 	getRoom,
 	downloadPdfChunked,
 	deleteRoom,
-	saveMusicState,
-	subscribeMusicState,
+	newClientId,
 } from '../Db';
+import { useSpotify, searchTracks, playlistTrackCount, shouldOpenMusic, clearOpenMusic } from '../Usespotify';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -1317,7 +1317,7 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 		const pendingText = text.trim();
 
 		// ── Add optimistic message so sender sees it (with replyTo) immediately ──
-		const clientId = crypto.randomUUID();
+		const clientId = newClientId();
 		const optimistic = {
 			id: `pending-${clientId}`,
 			clientId,
@@ -1549,216 +1549,38 @@ function SpotifyLogo({ size = 24, color = 'currentColor' }) {
 	);
 }
 
-// ─── PKCE helpers ─────────────────────────────────────────────────────────────
-function _b64url(buf) { return btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, ''); }
-async function _challenge(v) { return _b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v))); }
-function _rand(n) { const ch = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'; return Array.from(crypto.getRandomValues(new Uint8Array(n))).map((b) => ch[b % ch.length]).join(''); }
-
-const SP_SCOPES = [
-	'streaming',
-	'user-read-email',
-	'user-read-private',
-	'user-read-playback-state',
-	'user-modify-playback-state',
-	'playlist-read-private',
-	'playlist-read-collaborative',
-	'user-library-read',
-].join(' ');
-
-// ─── Spotify API helper ───────────────────────────────────────────────────────
-async function _spFetch(url, token, options = {}) {
-	const res = await fetch(url, {
-		...options,
-		headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(options.headers || {}) },
-	});
-	if (res.status === 204) return null;
-	if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.error?.message || `Spotify ${res.status}`); }
-	return res.json();
-}
-
-// ─── fetchAllPlaylists ────────────────────────────────────────────────────────
-async function _fetchAllPlaylists(token) {
-	const all = []; const seen = new Set();
-	const add = (items) => { if (!items) return; for (const pl of items) { if (!pl?.id || seen.has(pl.id)) continue; seen.add(pl.id); all.push(pl); } };
-	try {
-		let url = 'https://api.spotify.com/v1/me/playlists?limit=50'; let pages = 0;
-		while (url && pages < 10) { const d = await _spFetch(url, token); add(d?.items); url = d?.next || null; pages++; }
-	} catch (e) { console.warn('Playlists:', e); }
-	const curatedTerms = ['Daily Mix 1','Daily Mix 2','Daily Mix 3','Daily Mix 4','Daily Mix 5','Daily Mix 6','daylist','DJ','Discover Weekly','Release Radar','On Repeat','Repeat Rewind','Your Top Songs'];
-	await Promise.allSettled(curatedTerms.map(async (term) => {
-		try {
-			const d = await _spFetch(`https://api.spotify.com/v1/search?q=${encodeURIComponent(term)}&type=playlist&limit=5`, token);
-			add((d?.playlists?.items || []).filter(pl => pl?.owner?.id === 'spotify' || pl?.owner?.display_name?.toLowerCase() === 'spotify'));
-		} catch {}
-	}));
-	const ORDER = ['daily mix','daylist',' dj','discover weekly','release radar','on repeat','repeat rewind','your top songs'];
-	all.sort((a, b) => {
-		const aS = a.owner?.id === 'spotify' ? 1 : 0; const bS = b.owner?.id === 'spotify' ? 1 : 0;
-		if (aS !== bS) return bS - aS;
-		const aN = (a.name||'').toLowerCase(); const bN = (b.name||'').toLowerCase();
-		const aI = ORDER.findIndex(k => aN.includes(k)); const bI = ORDER.findIndex(k => bN.includes(k));
-		if (aI !== -1 && bI !== -1) return aI - bI; if (aI !== -1) return -1; if (bI !== -1) return 1;
-		return aN.localeCompare(bN);
-	});
-	return all;
-}
-
-// ─── useSpotify ───────────────────────────────────────────────────────────────
-function useSpotify({ roomId, clientId, redirectUri }) {
-	const [token,            setToken]            = useState(() => sessionStorage.getItem('sp_token') || null);
-	const [player,           setPlayer]           = useState(null);
-	const [deviceId,         setDeviceId]         = useState(null);
-	const [playerState,      setPlayerState]      = useState(null);
-	const [musicSync,        setMusicSync]        = useState(null);
-	const [playlists,        setPlaylists]        = useState([]);
-	const [loadingPlaylists, setLoadingPlaylists] = useState(false);
-	const [sdkReady,         setSdkReady]         = useState(false);
-	const [connecting,       setConnecting]       = useState(false);
-	const [error,            setError]            = useState(null);
-
-	const suppressSync = useRef(false);
-	const lastSentRef  = useRef(null);
-	const isSyncing    = useRef(false);
-
-	useEffect(() => {
-		const params = new URLSearchParams(window.location.search);
-		const code = params.get('code'); const verifier = sessionStorage.getItem('sp_verifier');
-		if (!code || !verifier) return;
-		window.history.replaceState({}, '', window.location.pathname);
-		fetch('https://accounts.spotify.com/api/token', {
-			method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-			body: new URLSearchParams({ client_id: clientId, grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: verifier }),
-		}).then(r => r.json()).then(d => {
-			if (d.access_token) {
-				sessionStorage.setItem('sp_token', d.access_token);
-				if (d.refresh_token) sessionStorage.setItem('sp_refresh', d.refresh_token);
-				setToken(d.access_token); setError(null);
-			} else { setError('Spotify auth failed: ' + (d.error_description || d.error || 'unknown')); }
-			sessionStorage.removeItem('sp_verifier');
-		}).catch(e => setError('Token exchange failed: ' + e.message));
-	}, [clientId, redirectUri]);
-
-	useEffect(() => {
-		if (!token) return;
-		if (window.Spotify) { setSdkReady(true); return; }
-		window.onSpotifyWebPlaybackSDKReady = () => setSdkReady(true);
-		if (!document.getElementById('spotify-sdk')) {
-			const s = document.createElement('script');
-			s.id = 'spotify-sdk'; s.src = 'https://sdk.scdn.co/spotify-player.js';
-			document.head.appendChild(s);
-		}
-	}, [token]);
-
-	useEffect(() => {
-		if (!sdkReady || !token) return;
-		const p = new window.Spotify.Player({ name: 'PageTurn 📚', getOAuthToken: cb => cb(token), volume: 0.6 });
-
-		p.addListener('ready',     ({ device_id }) => { setDeviceId(device_id); setConnecting(false); });
-		p.addListener('not_ready', () => setDeviceId(null));
-		p.addListener('player_state_changed', (state) => {
-			if (!state) return;
-			setPlayerState(state);
-			if (suppressSync.current) {
-				const track = state.track_window?.current_track;
-				if (!track) return;
-				const payload = {
-					trackUri: track.uri, trackName: track.name,
-					artistName: track.artists?.[0]?.name || '',
-					albumArt: track.album?.images?.[0]?.url || '',
-					albumName: track.album?.name || '',
-					isPlaying: !state.paused,
-					position: state.position, duration: state.duration || 0,
-					sentAt: Date.now(),
-				};
-				const last = lastSentRef.current;
-				const changed = !last || last.trackUri !== payload.trackUri || last.isPlaying !== payload.isPlaying || Math.abs((last.position||0) - payload.position) > 3000;
-				if (changed) { lastSentRef.current = payload; saveMusicState(roomId, payload).catch(console.error); }
-			}
-		});
-		p.addListener('initialization_error', ({ message }) => setError(message));
-		p.addListener('authentication_error', ({ message }) => { setError(message); sessionStorage.removeItem('sp_token'); setToken(null); });
-		p.addListener('account_error', ({ message }) => setError('Spotify Premium required. ' + message));
-
-		setConnecting(true); p.connect(); setPlayer(p);
-		return () => p.disconnect();
-	}, [sdkReady, token, roomId]);
-
-	useEffect(() => {
-		if (!token) return;
-		setLoadingPlaylists(true);
-		_fetchAllPlaylists(token).then(setPlaylists).catch(e => console.error('Playlist fetch:', e)).finally(() => setLoadingPlaylists(false));
-	}, [token]);
-
-	useEffect(() => {
-		if (!roomId) return;
-		return subscribeMusicState(roomId, setMusicSync);
-	}, [roomId]);
-
-	useEffect(() => {
-		if (!musicSync || !deviceId || !token) return;
-		if (suppressSync.current || isSyncing.current) return;
-		const age = Date.now() - (musicSync.sentAt || 0);
-		if (age > 30000) return;
-		const localTrack = playerState?.track_window?.current_track?.uri;
-		const localPaused = playerState?.paused;
-		if (localTrack === musicSync.trackUri && localPaused === !musicSync.isPlaying) return;
-		isSyncing.current = true;
-		(async () => {
-			try {
-				const drift = Date.now() - (musicSync.sentAt || Date.now());
-				const position = Math.max(0, (musicSync.position || 0) + drift);
-				await fetch('https://api.spotify.com/v1/me/player', { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ device_ids: [deviceId], play: false }) });
-				await new Promise(r => setTimeout(r, 300));
-				await fetch(`https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`, { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ uris: [musicSync.trackUri], position_ms: position }) });
-				if (!musicSync.isPlaying) { await new Promise(r => setTimeout(r, 400)); await fetch('https://api.spotify.com/v1/me/player/pause', { method: 'PUT', headers: { Authorization: `Bearer ${token}` } }); }
-			} catch (e) { console.error('Sync apply:', e); } finally { isSyncing.current = false; }
-		})();
-	}, [musicSync?.trackUri, musicSync?.isPlaying, musicSync?.sentAt, deviceId, token]);
-
-	const login = useCallback(async () => {
-		const verifier = _rand(64); const challenge = await _challenge(verifier);
-		sessionStorage.setItem('sp_verifier', verifier);
-		window.location.href = `https://accounts.spotify.com/authorize?` + new URLSearchParams({ client_id: clientId, response_type: 'code', redirect_uri: redirectUri, scope: SP_SCOPES, code_challenge_method: 'S256', code_challenge: challenge });
-	}, [clientId, redirectUri]);
-
-	const logout = useCallback(() => {
-		['sp_token','sp_refresh'].forEach(k => sessionStorage.removeItem(k));
-		setToken(null); setPlayer(null); setDeviceId(null); setPlayerState(null); setPlaylists([]);
-		player?.disconnect();
-	}, [player]);
-
-	const togglePlay   = useCallback(async () => { suppressSync.current = true; try { await player?.togglePlay(); } finally { setTimeout(() => { suppressSync.current = false; }, 3000); } }, [player]);
-	const nextTrack    = useCallback(async () => { suppressSync.current = true; try { await player?.nextTrack(); }  finally { setTimeout(() => { suppressSync.current = false; }, 3000); } }, [player]);
-	const prevTrack    = useCallback(async () => { suppressSync.current = true; try { await player?.previousTrack(); } finally { setTimeout(() => { suppressSync.current = false; }, 3000); } }, [player]);
-	const setVolume    = useCallback((v) => player?.setVolume(v), [player]);
-
-	const playPlaylist = useCallback(async (contextUri) => {
-		if (!token || !deviceId) return;
-		suppressSync.current = true;
-		try {
-			await fetch(`https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`, { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ context_uri: contextUri }) });
-		} finally { setTimeout(() => { suppressSync.current = false; }, 3000); }
-	}, [token, deviceId]);
-
-	return { token, login, logout, player, deviceId, connecting, playerState, musicSync, playlists, loadingPlaylists, sdkReady, error, playPlaylist, togglePlay, nextTrack, prevTrack, setVolume };
-}
-
 // ─── Music Sidebar ────────────────────────────────────────────────────────────
-function MusicSidebar({ roomId, onClose, isMobile }) {
-	const clientId    = import.meta.env.VITE_SPOTIFY_CLIENT_ID || '';
-	const redirectUri = import.meta.env.VITE_SPOTIFY_REDIRECT  || window.location.origin + '/';
-	const sp = useSpotify({ roomId, clientId, redirectUri });
+// A view only: the player and sync live in useSpotify, owned by ReaderPage.
+function MusicSidebar({ sp, onClose, isMobile }) {
+	const clientId = sp.clientIdSet;
 
 	const [volume,       setVolumeLocal] = useState(0.6);
 	const [seeking,      setSeeking]     = useState(false);
 	const [seekVal,      setSeekVal]     = useState(0);
 	const [showPlaylists,setShowPlaylists] = useState(false);
+	const [query,        setQuery]       = useState('');
+	const [results,      setResults]     = useState({ q: '', items: [], error: null });
+	const searchTimer = useRef(null);
+	useEffect(() => () => clearTimeout(searchTimer.current), []);
+
+	// Song search, 400 ms after the last keystroke. Results for an older query are dropped.
+	const onQuery = (q) => {
+		setQuery(q);
+		clearTimeout(searchTimer.current);
+		const term = q.trim();
+		if (!term) { setResults({ q: '', items: [], error: null }); return; }
+		searchTimer.current = setTimeout(() => {
+			searchTracks(term)
+				.then(items => setResults(r => (term === q.trim() ? { q: term, items, error: null } : r)))
+				.catch(e => setResults({ q: term, items: [], error: "Couldn't search Spotify: " + e.message }));
+		}, 400);
+	};
 
 	const localTrack  = sp.playerState?.track_window?.current_track;
-	const isPlaying   = sp.token ? !(sp.playerState?.paused ?? true) : false;
+	const isPlaying   = sp.signedIn ? !(sp.playerState?.paused ?? true) : false;
 	const position    = sp.playerState?.position    || 0;
 	const duration    = sp.playerState?.duration    || 0;
-	const isLocal     = !!sp.token && !!localTrack;
+	const isLocal     = !!sp.signedIn && !!localTrack;
 
 	const syncedTrack = sp.musicSync;
 	const display = isLocal
@@ -1778,8 +1600,8 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 			albumArt: syncedTrack.albumArt,
 			albumName:syncedTrack.albumName,
 			isPlaying:syncedTrack.isPlaying,
-			position: syncedTrack.position || 0,
-			duration: syncedTrack.duration  || 0,
+			position: syncedTrack.positionMs ?? syncedTrack.position ?? 0,
+			duration: syncedTrack.durationMs ?? syncedTrack.duration ?? 0,
 		}
 		: null;
 
@@ -1788,9 +1610,9 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 
 	const handleVolume = (v) => { setVolumeLocal(v); sp.setVolume(v); };
 	const handleSeekCommit = (ms) => {
-		if (!isLocal || !sp.deviceId || !sp.token) return;
+		if (!isLocal || !sp.deviceId) return;
 		setSeeking(false);
-		fetch(`https://api.spotify.com/v1/me/player/seek?position_ms=${ms}`, { method: 'PUT', headers: { Authorization: `Bearer ${sp.token}` } }).catch(console.error);
+		sp.seek(ms);
 	};
 
 	const wrapStyle = { background: '#0d0d0d', display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' };
@@ -1806,7 +1628,7 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 			<div style={{ position: 'relative', zIndex: 2, padding: '0.9rem 1rem', display: 'flex', alignItems: 'center', gap: '0.65rem', borderBottom: '1px solid rgba(255,255,255,0.06)', background: 'rgba(13,13,13,0.55)', backdropFilter: 'blur(20px)', flexShrink: 0 }}>
 				<SpotifyLogo size="18" color="#1DB954" />
 				<span style={{ flex: 1, color: '#fff', fontFamily: "'Lora',serif", fontWeight: 700, fontSize: '0.92rem' }}>Music</span>
-				{sp.token && (
+				{sp.signedIn && (
 					<>
 						<button
 							onClick={() => setShowPlaylists(v => !v)}
@@ -1826,7 +1648,14 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 				<button onClick={onClose} className="sp-btn" style={{ width: 30, height: 30, color: '#777', background: 'rgba(255,255,255,0.07)', borderRadius: '50%', fontSize: '0.82rem' }}>✕</button>
 			</div>
 
-			{!sp.token ? (
+			{sp.signedIn && sp.error && (
+				<div role="alert" style={{ position: 'relative', zIndex: 2, background: '#fdf0ee', borderBottom: '1px solid #e8a090', color: '#c0392b', padding: '6px 1rem', fontSize: '0.78rem', fontWeight: 600, flexShrink: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+					<span style={{ flex: 1 }}>⚠️ {sp.error}</span>
+					<button onClick={sp.clearError} aria-label="Dismiss" style={{ color: '#c0392b', fontWeight: 700, cursor: 'pointer' }}>✕</button>
+				</div>
+			)}
+
+			{!sp.signedIn ? (
 				<div style={{ position: 'relative', zIndex: 1, flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '2rem 1.75rem', gap: '1.5rem', textAlign: 'center', overflowY: 'auto' }}>
 					<div style={{ width: 80, height: 80, borderRadius: '50%', background: 'linear-gradient(135deg,#1DB954 0%,#0f7a35 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 0 0 0 rgba(29,185,84,0.4)', animation: 'spPulse 2.4s ease-in-out infinite', flexShrink: 0 }}>
 						<SpotifyLogo size="40" color="#fff" />
@@ -1841,13 +1670,14 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 						</div>
 					)}
 					{sp.error && (
-						<div style={{ width: '100%', background: 'rgba(224,92,74,0.1)', border: '1px solid rgba(224,92,74,0.25)', borderRadius: 10, padding: '0.65rem 0.9rem' }}>
-							<p style={{ color: '#e05c4a', fontSize: '0.73rem' }}>⚠ {sp.error}</p>
+						<div role="alert" style={{ width: '100%', background: '#fdf0ee', border: '1px solid #e8a090', borderRadius: 10, color: '#c0392b', padding: '6px 1rem', fontSize: '0.78rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.5rem', textAlign: 'left' }}>
+							<span style={{ flex: 1 }}>⚠️ {sp.error}</span>
+							<button onClick={sp.clearError} aria-label="Dismiss" style={{ color: '#c0392b', fontWeight: 700, cursor: 'pointer' }}>✕</button>
 						</div>
 					)}
-					<button onClick={sp.login} disabled={!clientId}
+					<button onClick={sp.login} disabled={!clientId || sp.connecting}
 						style={{ background: clientId ? '#1DB954' : '#2a2a2a', color: '#fff', border: 'none', borderRadius: 100, padding: '0.85rem 2.5rem', fontWeight: 800, fontSize: '0.92rem', cursor: clientId ? 'pointer' : 'not-allowed', boxShadow: clientId ? '0 4px 24px rgba(29,185,84,0.45)' : 'none', fontFamily: "'Lora',serif", letterSpacing: '0.03em', transition: 'all 0.18s' }}>
-						Connect with Spotify
+						{sp.connecting ? 'Connecting…' : sp.needsReconnect ? 'Reconnect Spotify' : 'Connect with Spotify'}
 					</button>
 					{syncedTrack && (
 						<div style={{ width: '100%', background: '#181818', border: '1px solid #2a2a2a', borderRadius: 14, padding: '0.9rem', display: 'flex', alignItems: 'center', gap: '0.9rem' }}>
@@ -1863,6 +1693,39 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 
 			) : showPlaylists ? (
 				<div style={{ position: 'relative', zIndex: 1, flex: 1, overflowY: 'auto', padding: '0.5rem 0' }}>
+					<div style={{ padding: '0.25rem 1rem 0.5rem' }}>
+						<input
+							type="search" value={query} onChange={e => onQuery(e.target.value)}
+							placeholder="Search songs" aria-label="Search songs"
+							style={{ width: '100%', background: '#1f1f1f', color: '#fff', border: '1px solid #2e2e2e', borderRadius: 100, padding: '0.5rem 0.9rem', fontSize: '0.8rem' }} />
+					</div>
+					{query.trim() && (
+						<div style={{ paddingBottom: '0.5rem', borderBottom: '1px solid rgba(255,255,255,0.06)', marginBottom: '0.5rem' }}>
+							{results.error ? (
+								<p role="alert" style={{ color: '#e05c4a', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>⚠️ {results.error}</p>
+							) : results.q !== query.trim() ? (
+								<p style={{ color: '#555', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>Searching…</p>
+							) : results.items.length === 0 ? (
+								<p style={{ color: '#555', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>No songs found.</p>
+							) : results.items.map(t => (
+								<button
+									key={t.id}
+									onClick={() => { sp.playTrack(t.uri); setShowPlaylists(false); haptic(8); }}
+									style={{ width: '100%', display: 'flex', alignItems: 'center', gap: '0.75rem', padding: '0.45rem 1rem', background: 'none', border: 'none', cursor: 'pointer', textAlign: 'left' }}
+									onMouseOver={e => e.currentTarget.style.background = 'rgba(255,255,255,0.05)'}
+									onMouseOut={e =>  e.currentTarget.style.background = 'none'}>
+									<div style={{ width: 36, height: 36, borderRadius: 4, overflow: 'hidden', background: '#1f1f1f', flexShrink: 0 }}>
+										{t.album?.images?.[0]?.url && <img src={t.album.images[t.album.images.length - 1].url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}
+									</div>
+									<div style={{ flex: 1, minWidth: 0 }}>
+										<p style={{ color: '#fff', fontSize: '0.8rem', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.name}</p>
+										<p style={{ color: '#555', fontSize: '0.68rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.artists?.map(a => a.name).join(', ')}</p>
+									</div>
+								</button>
+							))}
+						</div>
+					)}
+					{sp.playlistsError && <p role="alert" style={{ color: '#e05c4a', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>⚠️ {sp.playlistsError}</p>}
 					{sp.loadingPlaylists ? (
 						<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '3rem', gap: '0.75rem', flexDirection: 'column' }}>
 							<div style={{ width: 24, height: 24, border: '2.5px solid rgba(29,185,84,0.3)', borderTopColor: '#1DB954', borderRadius: '50%', animation: 'spSpin 0.8s linear infinite' }} />
@@ -1886,7 +1749,7 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 								<p style={{ color: '#fff', fontSize: '0.82rem', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{pl.name}</p>
 								<p style={{ color: '#555', fontSize: '0.68rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
 									{pl.owner?.id === 'spotify' ? '✦ Spotify' : pl.owner?.display_name || ''}
-									{pl.tracks?.total ? ` · ${pl.tracks.total} tracks` : ''}
+									{playlistTrackCount(pl) ? ` · ${playlistTrackCount(pl)} tracks` : ''}
 								</p>
 							</div>
 						</button>
@@ -1900,12 +1763,11 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 					<p style={{ color: '#3a3a3a', fontSize: '0.68rem' }}>Open Spotify on any device first</p>
 				</div>
 
-			) : sp.token && !sp.deviceId ? (
+			) : sp.signedIn && !sp.deviceId ? (
 				<div style={{ position: 'relative', zIndex: 1, flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '1rem', padding: '2rem', textAlign: 'center' }}>
 					<div style={{ fontSize: '2.5rem', animation: 'floatBob 3s ease-in-out infinite' }}>📱</div>
 					<p style={{ color: '#fff', fontWeight: 700, fontFamily: "'Lora',serif", fontSize: '1rem' }}>Open Spotify</p>
 					<p style={{ color: '#555', fontSize: '0.8rem', lineHeight: 1.75, maxWidth: 240 }}>Open the Spotify app on any device and start playing something. PageTurn will appear as a connected device.</p>
-					{sp.error && <p style={{ color: '#e05c4a', fontSize: '0.73rem' }}>⚠ {sp.error}</p>}
 				</div>
 
 			) : display ? (
@@ -2052,6 +1914,11 @@ export default function ReaderPage() {
 	const { session, navigate, setSession, user } = useApp();
 	const { userId, name, color, roomId, partner } = session || {};
 
+	// Spotify lives here, not in the music panel, so music keeps playing (and
+	// syncing) while the panel is closed. It disconnects when you leave the room.
+	const spotify = useSpotify({ roomId, myUserId: userId, session });
+	const spotifyPlaying = !!spotify.playerState && !spotify.playerState.paused;
+
 	const [pdfDoc, setPdfDoc] = useState(null);
 	const [totalPages, setTotalPages] = useState(0);
 	const [pdfLoading, setPdfLoading] = useState(true);
@@ -2061,7 +1928,9 @@ export default function ReaderPage() {
 	const [ending, setEnding] = useState(false);
 	const [chapters, setChapters] = useState([]);
 	const [tocOpen, setTocOpen] = useState(false);
-	const [musicOpen, setMusicOpen] = useState(false);
+	// Opened straight away when coming back from Spotify sign-in to this room.
+	const [musicOpen, setMusicOpen] = useState(() => shouldOpenMusic(roomId));
+	useEffect(() => { clearOpenMusic(); }, []);
 	const [jumpOpen, setJumpOpen] = useState(false);
 	const [theme, setTheme] = useState(0);
 	const [turnDir, setTurnDir] = useState(null);
@@ -2431,7 +2300,7 @@ export default function ReaderPage() {
 
 				{musicOpen && (
 					<MusicSidebar
-						roomId={roomId}
+						sp={spotify}
 						onClose={() => setMusicOpen(false)}
 						isMobile={isMobile}
 					/>
@@ -2444,7 +2313,7 @@ export default function ReaderPage() {
 				unreadCount={unreadCount} onOpenChat={openChat} onOpenToc={openToc} onOpenMusic={openMusic}
 				tocOpen={tocOpen} chatOpen={chatOpen} musicOpen={musicOpen}
 				toast={toast} onDismissToast={() => setToast(null)}
-				hasChapters={chapters.length > 0} spotifyConnected={musicOpen} nowPlaying={musicOpen}
+				hasChapters={chapters.length > 0} spotifyConnected={spotify.signedIn} nowPlaying={spotifyPlaying}
 				theme={theme} onCycleTheme={cycleTheme}
 			/>
 
@@ -2462,7 +2331,7 @@ export default function ReaderPage() {
 				unreadCount={unreadCount} onOpenChat={openChat} onOpenToc={openToc} onOpenMusic={openMusic}
 				tocOpen={tocOpen} chatOpen={chatOpen} musicOpen={musicOpen}
 				toast={toast} onDismissToast={() => setToast(null)}
-				hasChapters={chapters.length > 0} spotifyConnected={musicOpen} nowPlaying={musicOpen}
+				hasChapters={chapters.length > 0} spotifyConnected={spotify.signedIn} nowPlaying={spotifyPlaying}
 				onPrev={() => goToPage(currentPage - 1)} onNext={() => goToPage(currentPage + 1)}
 				totalPages={totalPages}
 			/>
