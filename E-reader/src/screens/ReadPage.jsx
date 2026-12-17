@@ -1,21 +1,33 @@
 // src/screens/ReadPage.jsx
-import { useState, useEffect, useRef, useCallback } from 'react';
-import * as pdfjs from 'pdfjs-dist';
+import { useState, useEffect, useRef, useCallback, useEffectEvent } from 'react';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { useApp } from '../App';
+import { useApp } from '../AppContext';
 import { useRoom } from '../Useroom';
 import {
 	getRoom,
 	downloadPdfChunked,
 	deleteRoom,
-	saveMusicState,
-	subscribeMusicState,
+	newClientId,
 } from '../Db';
+import { useSpotify, searchTracks, playlistTrackCount, shouldOpenMusic, clearOpenMusic } from '../Usespotify';
 
-pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+// pdf.js (~400 kB) is loaded on first use, not with the app. One shared load;
+// a failed load (e.g. offline) is retried next time.
+let pdfjsPromise = null;
+function loadPdfjs() {
+	if (!pdfjsPromise) {
+		pdfjsPromise = import('pdfjs-dist')
+			.then((pdfjs) => { pdfjs.GlobalWorkerOptions.workerSrc = workerUrl; return pdfjs; })
+			.catch((e) => { pdfjsPromise = null; throw e; });
+	}
+	return pdfjsPromise;
+}
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-const haptic = (ms = 8) => { try { navigator.vibrate?.(ms); } catch {} };
+const haptic = (ms = 8) => {
+	try { navigator.vibrate?.(ms); }
+	catch { /* vibration blocked or unsupported: haptics are optional */ }
+};
 
 const timeAgo = (ts) => {
 	const d = Math.floor((Date.now() - ts) / 1000);
@@ -253,23 +265,117 @@ function useWakeLock() {
 	}, []);
 }
 
-// ─── Hook: pinch zoom ────────────────────────────────────────────────────────
-function usePinchZoom(enabled) {
+// ─── Hook: pinch zoom (1x–3x) ────────────────────────────────────────────────
+// Two-finger pinch on the page container. While the fingers move, the page
+// stage is scaled with a CSS transform (cheap). 150 ms after the gesture ends
+// the new zoom is committed and <PdfPage> re-renders the page sharply.
+// One-finger drags are left to the browser, so a zoomed page pans natively.
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 3;
+const IDENTITY = { s: 1, tx: 0, ty: 0 };
+
+function usePinchZoom({ enabled, ready, scrollRef, stageRef }) {
 	const [zoom, setZoom] = useState(1);
-	const lastDist = useRef(null);
-	const pStart = useCallback((e) => {
-		if (!enabled || e.touches.length !== 2) return;
-		lastDist.current = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-	}, [enabled]);
-	const pMove = useCallback((e) => {
-		if (!enabled || e.touches.length !== 2 || lastDist.current === null) return;
-		const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-		setZoom(z => Math.min(3, Math.max(0.8, z * (d / lastDist.current))));
-		lastDist.current = d;
-	}, [enabled]);
-	const pEnd = useCallback(() => { lastDist.current = null; }, []);
-	const resetZoom = useCallback(() => setZoom(1), []);
-	return { zoom, resetZoom, pinchHandlers: { onTouchStart: pStart, onTouchMove: pMove, onTouchEnd: pEnd } };
+	const zoomRef = useRef(1);
+	const transformRef = useRef(IDENTITY);
+	const commitTimer = useRef(null);
+
+	const commitZoom = useCallback((z) => {
+		zoomRef.current = z;
+		setZoom(z);
+	}, []);
+	const resetZoom = useCallback(() => {
+		clearTimeout(commitTimer.current);
+		commitZoom(1);
+	}, [commitZoom]);
+
+	useEffect(() => {
+		const el = scrollRef.current;
+		if (!enabled || !ready || !el) return;
+		let pinch = null;
+		const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+		const mid = (t) => ({ x: (t[0].clientX + t[1].clientX) / 2, y: (t[0].clientY + t[1].clientY) / 2 });
+		const paint = () => {
+			const { s, tx, ty } = transformRef.current;
+			if (stageRef.current) stageRef.current.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
+		};
+		// Drop the transform but keep the page where it appears (scroll instead).
+		const flatten = () => {
+			const stage = stageRef.current;
+			if (!stage) return;
+			const before = stage.getBoundingClientRect();
+			stage.style.transform = '';
+			transformRef.current = IDENTITY;
+			const after = stage.getBoundingClientRect();
+			el.scrollLeft += after.left - before.left;
+			el.scrollTop += after.top - before.top;
+		};
+
+		const onStart = (e) => {
+			if (e.touches.length !== 2 || !stageRef.current) return;
+			clearTimeout(commitTimer.current);
+			const { s, tx, ty } = transformRef.current;
+			const rect = stageRef.current.getBoundingClientRect();
+			const m = mid(e.touches);
+			pinch = {
+				d0: dist(e.touches), s0: s,
+				left: rect.left - tx, top: rect.top - ty, // stage position without the transform
+				qx: (m.x - rect.left) / s, qy: (m.y - rect.top) / s, // page point under the fingers
+			};
+		};
+		const onMove = (e) => {
+			if (!pinch || e.touches.length !== 2) return;
+			e.preventDefault(); // two-finger gestures are ours, not the browser's
+			const z = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoomRef.current * pinch.s0 * (dist(e.touches) / pinch.d0)));
+			const s = z / zoomRef.current;
+			const m = mid(e.touches);
+			transformRef.current = { s, tx: m.x - pinch.left - s * pinch.qx, ty: m.y - pinch.top - s * pinch.qy };
+			paint();
+		};
+		const onEnd = (e) => {
+			if (!pinch || e.touches.length >= 2) return;
+			pinch = null;
+			commitTimer.current = setTimeout(() => {
+				const target = zoomRef.current * transformRef.current.s;
+				if (Math.abs(target - zoomRef.current) < 0.01) flatten(); // only moved, no zoom change
+				else commitZoom(target); // <PdfPage> re-renders and flattens
+			}, 150);
+		};
+
+		el.addEventListener('touchstart', onStart, { passive: true });
+		el.addEventListener('touchmove', onMove, { passive: false });
+		el.addEventListener('touchend', onEnd, { passive: true });
+		el.addEventListener('touchcancel', onEnd, { passive: true });
+		return () => {
+			clearTimeout(commitTimer.current);
+			el.removeEventListener('touchstart', onStart);
+			el.removeEventListener('touchmove', onMove);
+			el.removeEventListener('touchend', onEnd);
+			el.removeEventListener('touchcancel', onEnd);
+		};
+	}, [enabled, ready, scrollRef, stageRef, commitZoom]);
+
+	return { zoom, zoomRef, transformRef, resetZoom };
+}
+
+// Window size, updated 200 ms after the last resize / rotation.
+function useViewportSize(delay = 200) {
+	const [size, setSize] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
+	useEffect(() => {
+		let t;
+		const onResize = () => {
+			clearTimeout(t);
+			t = setTimeout(() => setSize({ w: window.innerWidth, h: window.innerHeight }), delay);
+		};
+		window.addEventListener('resize', onResize);
+		window.addEventListener('orientationchange', onResize);
+		return () => {
+			clearTimeout(t);
+			window.removeEventListener('resize', onResize);
+			window.removeEventListener('orientationchange', onResize);
+		};
+	}, [delay]);
+	return size;
 }
 
 function useSwipe(onSwipeLeft, onSwipeRight, { threshold = 50, maxVertical = 80 } = {}) {
@@ -278,7 +384,7 @@ function useSwipe(onSwipeLeft, onSwipeRight, { threshold = 50, maxVertical = 80 
 	const swiping = useRef(false);
 
 	const onTouchStart = useCallback((e) => {
-		if (e.touches.length !== 1) return;
+		if (e.touches.length !== 1) { swiping.current = false; return; } // pinch, not a swipe
 		startX.current = e.touches[0].clientX;
 		startY.current = e.touches[0].clientY;
 		swiping.current = true;
@@ -309,87 +415,103 @@ function useSwipe(onSwipeLeft, onSwipeRight, { threshold = 50, maxVertical = 80 
 }
 
 // ─── PDF Canvas Renderer ──────────────────────────────────────────────────────
-function PdfPage({ pdfDoc, pageNum, zoom = 1, themeClass }) {
+// Keeps canvases under ~16 M pixels: mobile browsers refuse larger ones.
+const MAX_CANVAS_PIXELS = 16_000_000;
+
+function PdfPage({ pdfDoc, pageNum, zoom = 1, themeClass, scrollRef, stageRef, transformRef }) {
 	const canvasRef = useRef(null);
 	const renderRef = useRef(null);
+	const viewport = useViewportSize(200); // re-render on resize / rotation
+	const isMob = viewport.w <= 768;
 
 	useEffect(() => {
 		if (!pdfDoc || !canvasRef.current) return;
 		let cancelled = false;
-		if (renderRef.current) {
-			renderRef.current.cancel();
-			renderRef.current = null;
-		}
+		// Never let two pdf.js renders run for this canvas.
+		renderRef.current?.cancel();
+		renderRef.current = null;
 
 		pdfDoc.getPage(pageNum).then((page) => {
 			if (cancelled || !canvasRef.current) return;
-			const container = canvasRef.current.parentElement;
-			const isMob = window.innerWidth <= 768;
-
-			const containerWidth = container ? container.clientWidth : window.innerWidth;
-			const availableHeight = isMob
-				? window.innerHeight - 48 - 74
-				: window.innerHeight - 48;
-
-			const dpr = Math.min(window.devicePixelRatio || 1, 3);
+			const canvas = canvasRef.current;
+			const scroller = scrollRef?.current;
+			const stage = stageRef?.current;
+			const containerWidth = scroller ? scroller.clientWidth : viewport.w;
+			const availableHeight = isMob ? viewport.h - 48 - 74 : viewport.h - 48;
 
 			const baseVp = page.getViewport({ scale: 1 });
+			const fit = isMob
+				? Math.min(availableHeight / baseVp.height, containerWidth / baseVp.width)
+				: Math.min((containerWidth - 48) / baseVp.width, 1.8);
+			const cssScale = fit * zoom;
+			const cssW = baseVp.width * cssScale;
+			const cssH = baseVp.height * cssScale;
 
-			let cssScale;
-			if (isMob) {
-				const scaleByHeight = availableHeight / baseVp.height;
-				const scaleByWidth = containerWidth / baseVp.width;
-				cssScale = Math.min(scaleByHeight, scaleByWidth) * zoom;
-			} else {
-				cssScale = Math.min((containerWidth - 48) / baseVp.width, 1.8) * zoom;
+			let dpr = Math.min(window.devicePixelRatio || 1, 3);
+			const pixels = cssW * cssH * dpr * dpr;
+			if (pixels > MAX_CANVAS_PIXELS) dpr *= Math.sqrt(MAX_CANVAS_PIXELS / pixels);
+			const vp = page.getViewport({ scale: cssScale * dpr });
+
+			// 1. Take the new size now (old pixels stretched meanwhile), drop any
+			//    pinch transform, and scroll so the page stays where it appeared.
+			const before = stage?.getBoundingClientRect();
+			if (stage) stage.style.transform = '';
+			if (transformRef) transformRef.current = IDENTITY;
+			canvas.style.width = `${cssW}px`;
+			canvas.style.height = `${cssH}px`;
+			if (before && scroller) {
+				const after = stage.getBoundingClientRect();
+				scroller.scrollLeft += after.left - before.left;
+				scroller.scrollTop += after.top - before.top;
 			}
 
-			const physicalScale = cssScale * dpr;
-
-			const vp = page.getViewport({ scale: physicalScale });
-			const canvas = canvasRef.current;
-
-			canvas.width = vp.width;
-			canvas.height = vp.height;
-			canvas.style.width = `${vp.width / dpr}px`;
-			canvas.style.height = `${vp.height / dpr}px`;
-
-			const ctx = canvas.getContext('2d');
-			const task = page.render({ canvasContext: ctx, viewport: vp });
+			// 2. Render sharply off-screen, then copy in one step (no blank flash).
+			const off = document.createElement('canvas');
+			off.width = Math.floor(vp.width);
+			off.height = Math.floor(vp.height);
+			const task = page.render({ canvasContext: off.getContext('2d'), viewport: vp });
 			renderRef.current = task;
-			task.promise.catch((e) => {
-				if (e?.name !== 'RenderingCancelledException') console.error(e);
-			});
+			task.promise
+				.then(() => {
+					if (cancelled || !canvasRef.current) return;
+					canvas.width = off.width;
+					canvas.height = off.height;
+					canvas.getContext('2d').drawImage(off, 0, 0);
+					off.width = 0; // free the off-screen bitmap
+					off.height = 0;
+				})
+				.catch((e) => {
+					if (e?.name !== 'RenderingCancelledException') console.error(e);
+				});
 		});
 
 		return () => {
 			cancelled = true;
-			if (renderRef.current) {
-				renderRef.current.cancel();
-				renderRef.current = null;
-			}
+			renderRef.current?.cancel();
+			renderRef.current = null;
 		};
-	}, [pdfDoc, pageNum]);
-
-	const isMob = typeof window !== 'undefined' && window.innerWidth <= 768;
+	}, [pdfDoc, pageNum, zoom, viewport, isMob, scrollRef, stageRef, transformRef]);
 
 	return (
 		<div
 			className={themeClass || ''}
 			style={{
 				display: 'flex',
-				justifyContent: 'center',
 				padding: isMob ? '6px 0 0 0' : '1.5rem 1.5rem 2rem',
 			}}>
-			<canvas
-				ref={canvasRef}
-				style={{
-					display: 'block',
-					maxWidth: '100%',
-					boxShadow: isMob ? 'none' : '0 4px 32px rgba(26,18,8,0.13)',
-					borderRadius: isMob ? 0 : 4,
-				}}
-			/>
+			{/* margin: auto centres the page, and unlike justify-content keeps a
+			    zoomed page that is wider than the screen fully scrollable. */}
+			<div ref={stageRef} style={{ margin: '0 auto', transformOrigin: '0 0', willChange: 'transform' }}>
+				<canvas
+					ref={canvasRef}
+					style={{
+						display: 'block',
+						maxWidth: zoom > 1 ? 'none' : '100%',
+						boxShadow: isMob ? 'none' : '0 4px 32px rgba(26,18,8,0.13)',
+						borderRadius: isMob ? 0 : 4,
+					}}
+				/>
+			</div>
 		</div>
 	);
 }
@@ -676,7 +798,7 @@ function MobileNavBar({
 	me, partner, partnerPage, currentPage, unreadCount,
 	onOpenChat, onOpenToc, onOpenMusic,
 	tocOpen, chatOpen, musicOpen,
-	toast, onDismissToast, hasChapters, spotifyConnected, nowPlaying,
+	toast, onDismissToast, hasChapters, spotifyConnected,
 	onPrev, onNext, totalPages,
 	theme, onCycleTheme,
 }) {
@@ -889,9 +1011,8 @@ function EmojiPicker({ onSelect, onClose }) {
 }
 
 // ─── SwipeableMessage ─────────────────────────────────────────────────────────
-function SwipeableMessage({ msg, isMe, isLast, myUserId, allMessages, reactions, onReply, onReact, onContextMenu, partnerColor }) {
+function SwipeableMessage({ msg, isMe, isLast, myUserId, reactions, onReply, onReact, onContextMenu, partnerColor, onRetry, onRemove }) {
 	const [swipeDx, setSwipeDx] = useState(0);
-	const [hinted, setHinted] = useState(false);
 	const swipeStartX = useRef(null);
 	const swipeStartY = useRef(null);
 	const didTrigger = useRef(false);
@@ -914,8 +1035,6 @@ function SwipeableMessage({ msg, isMe, isLast, myUserId, allMessages, reactions,
 			if (dx > 52 && !didTrigger.current) {
 				didTrigger.current = true;
 				haptic(12);
-				setHinted(true);
-				setTimeout(() => setHinted(false), 400);
 			}
 		}
 	};
@@ -1070,9 +1189,17 @@ function SwipeableMessage({ msg, isMe, isLast, myUserId, allMessages, reactions,
 							</span>
 						)}
 						{/* Sending indicator for optimistic messages */}
-						{isMe && msg._pending && (
+						{isMe && msg._pending && !msg._failed && (
 							<span style={{ fontSize: '0.6rem', color: 'var(--ink-faint)', fontStyle: 'italic' }}>sending…</span>
 						)}
+					</div>
+				)}
+
+				{isMe && msg._failed && (
+					<div role="alert" style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', paddingInline: '0.25rem', fontSize: '0.65rem' }}>
+						<span style={{ color: '#c0392b', fontWeight: 700 }}>⚠️ Not sent</span>
+						<button onClick={() => onRetry(msg.clientId)} style={{ color: 'var(--amber)', fontWeight: 700, cursor: 'pointer', textDecoration: 'underline' }}>Retry</button>
+						<button onClick={() => onRemove(msg.clientId)} style={{ color: 'var(--ink-faint)', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline' }}>Remove</button>
 					</div>
 				)}
 			</div>
@@ -1097,57 +1224,51 @@ function TypingBubble({ partner }) {
 }
 
 // ─── Chat Sidebar ─────────────────────────────────────────────────────────────
-function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose, isMobile, bookTitle, myName, myColor }) {
+function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose, isMobile, myName, myColor, partnerTyping, onTyping, onTypingStop, onReact }) {
 	const [text, setText] = useState('');
 	const [emojiOpen, setEmojiOpen] = useState(false);
 	const [replyTo, setReplyTo] = useState(null);
-	const [reactions, setReactions] = useState({});
 	const [popup, setPopup] = useState(null);
 	const [inputOffset, setInputOffset] = useState(0);
-	const [partnerTyping, setPartnerTyping] = useState(false);
-	const [readUpTo, setReadUpTo] = useState(null);
 
-	// ── Optimistic messages: shown instantly by sender, dropped once Firebase echoes back ──
+	// ── Optimistic messages: shown instantly by sender, replaced by the server
+	//    copy with the same clientId. A failed send stays, marked "Not sent".
 	const [pendingMessages, setPendingMessages] = useState([]);
 
 	const endRef = useRef();
 	const inputRef = useRef();
-	const prevPartnerMsgCount = useRef(0);
 
-	// Merge Firebase messages with pending optimistic ones.
-	// A pending message is dropped once a real message from the same user
-	// with the same text arrives within a 10-second window.
+	// Merge Firebase messages with the pending ones not yet echoed back.
+	// Old messages without a clientId are simply shown as they are.
+	const serverClientIds = new Set(messages.map((m) => m.clientId).filter(Boolean));
 	const allMessages = [
 		...messages,
-		...pendingMessages.filter(
-			(p) => !messages.some(
-				(m) => m.userId === myUserId && m.text === p.text && Math.abs(m.ts - p.ts) < 10000,
-			),
-		),
+		...pendingMessages.filter((p) => !serverClientIds.has(p.clientId)),
 	];
+
+	// Reactions come from each message doc: reactions: { <uid>: [emoji, ...] }.
+	// Shaped as { [msgId]: { [emoji]: { count, users } } } for the bubbles.
+	const reactions = {};
+	for (const m of messages) {
+		const byEmoji = {};
+		for (const [uid, emojis] of Object.entries(m.reactions || {})) {
+			for (const e of emojis || []) {
+				byEmoji[e] = byEmoji[e] || { count: 0, users: [] };
+				byEmoji[e].count++;
+				byEmoji[e].users.push(uid);
+			}
+		}
+		if (Object.keys(byEmoji).length) reactions[m.id] = byEmoji;
+	}
+
+	// Closing the chat clears my "typing" state.
+	useEffect(() => () => onTypingStop(), [onTypingStop]);
 
 	useEffect(() => {
 		endRef.current?.scrollIntoView({ behavior: 'smooth' });
 	}, [allMessages.length, partnerTyping]);
 
 	useEffect(() => { setTimeout(() => inputRef.current?.focus(), 80); }, []);
-
-	useEffect(() => {
-		const partnerMsgs = messages.filter(m => m.userId !== myUserId);
-		if (partnerMsgs.length > prevPartnerMsgCount.current) {
-			setPartnerTyping(false);
-			const last = partnerMsgs[partnerMsgs.length - 1];
-			if (last) setReadUpTo(last.id);
-		}
-		prevPartnerMsgCount.current = partnerMsgs.length;
-	}, [messages, myUserId]);
-
-	useEffect(() => {
-		const partnerMsgs = messages.filter(m => m.userId !== myUserId);
-		if (partnerMsgs.length > 0) {
-			setReadUpTo(partnerMsgs[partnerMsgs.length - 1].id);
-		}
-	}, [messages, myUserId]);
 
 	useEffect(() => {
 		if (!isMobile || !window.visualViewport) return;
@@ -1162,6 +1283,23 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 		el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight, 120) + 'px';
 	}, [text]);
 
+	// Send (or re-send) a pending message; on failure mark it "Not sent".
+	const setPendingFailed = (clientId, failed) =>
+		setPendingMessages(prev => prev.map(p => (p.clientId === clientId ? { ...p, _failed: failed } : p)));
+	const deliver = (p) => {
+		onSend(p.text, p.replyTo, p.clientId).catch((err) => {
+			console.error('Message not sent:', err);
+			setPendingFailed(p.clientId, true);
+		});
+	};
+	const retrySend = (clientId) => {
+		const p = pendingMessages.find(m => m.clientId === clientId);
+		if (!p) return;
+		setPendingFailed(clientId, false);
+		deliver(p);
+	};
+	const removePending = (clientId) => setPendingMessages(prev => prev.filter(p => p.clientId !== clientId));
+
 	const send = () => {
 		if (!text.trim()) return;
 
@@ -1170,8 +1308,10 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 		const pendingText = text.trim();
 
 		// ── Add optimistic message so sender sees it (with replyTo) immediately ──
+		const clientId = newClientId();
 		const optimistic = {
-			id: `pending-${Date.now()}-${Math.random()}`,
+			id: `pending-${clientId}`,
+			clientId,
 			userId: myUserId,
 			name: myName || 'You',
 			color: myColor,
@@ -1183,7 +1323,7 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 		};
 		setPendingMessages(prev => [...prev, optimistic]);
 
-		onSend(pendingText, pendingReply);
+		deliver(optimistic);
 		setText('');
 		setReplyTo(null);
 		setEmojiOpen(false);
@@ -1191,22 +1331,12 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 		setTimeout(() => inputRef.current?.focus(), 10);
 	};
 
+
 	const toggleReaction = (msgId, emoji) => {
-		setReactions(r => {
-			const msgR = { ...(r[msgId] || {}) };
-			const existing = msgR[emoji] || { count: 0, users: [] };
-			const alreadyReacted = existing.users.includes(myUserId);
-			if (alreadyReacted) {
-				const users = existing.users.filter(u => u !== myUserId);
-				if (users.length === 0) {
-					const next = { ...msgR }; delete next[emoji]; return { ...r, [msgId]: next };
-				}
-				return { ...r, [msgId]: { ...msgR, [emoji]: { count: users.length, users } } };
-			} else {
-				const users = [...existing.users, myUserId];
-				return { ...r, [msgId]: { ...msgR, [emoji]: { count: users.length, users } } };
-			}
-		});
+		const msg = messages.find(m => m.id === msgId);
+		if (!msg) return; // not on the server yet (pending), nothing to react to
+		const iMine = (msg.reactions?.[myUserId] || []).includes(emoji);
+		onReact(msgId, emoji, !iMine);
 		haptic(5);
 	};
 
@@ -1278,7 +1408,7 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 					</div>
 				)}
 
-				{grouped.map((msg, i) => {
+				{grouped.map((msg) => {
 					const isMe = msg.userId === myUserId;
 					const isLastMine = msg.id === lastMyMsgId;
 					return (
@@ -1288,11 +1418,12 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 							isMe={isMe}
 							isLast={isLastMine}
 							myUserId={myUserId}
-							allMessages={allMessages}
 							reactions={reactions}
 							partnerColor={partner.color}
 							onReply={setReplyTo}
 							onReact={toggleReaction}
+							onRetry={retrySend}
+							onRemove={removePending}
 							onContextMenu={e => { e.preventDefault(); setPopup({ msgId: msg.id, x: e.clientX, y: e.clientY }); }}
 						/>
 					);
@@ -1342,7 +1473,10 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 					<textarea
 						ref={inputRef}
 						value={text}
-						onChange={e => setText(e.target.value)}
+						onChange={e => {
+							setText(e.target.value);
+							if (e.target.value.trim()) onTyping(); else onTypingStop();
+						}}
 						onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
 						placeholder={`Message ${partner.name || 'partner'}…`}
 						rows={1}
@@ -1405,216 +1539,38 @@ function SpotifyLogo({ size = 24, color = 'currentColor' }) {
 	);
 }
 
-// ─── PKCE helpers ─────────────────────────────────────────────────────────────
-function _b64url(buf) { return btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, ''); }
-async function _challenge(v) { return _b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v))); }
-function _rand(n) { const ch = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'; return Array.from(crypto.getRandomValues(new Uint8Array(n))).map((b) => ch[b % ch.length]).join(''); }
-
-const SP_SCOPES = [
-	'streaming',
-	'user-read-email',
-	'user-read-private',
-	'user-read-playback-state',
-	'user-modify-playback-state',
-	'playlist-read-private',
-	'playlist-read-collaborative',
-	'user-library-read',
-].join(' ');
-
-// ─── Spotify API helper ───────────────────────────────────────────────────────
-async function _spFetch(url, token, options = {}) {
-	const res = await fetch(url, {
-		...options,
-		headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(options.headers || {}) },
-	});
-	if (res.status === 204) return null;
-	if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.error?.message || `Spotify ${res.status}`); }
-	return res.json();
-}
-
-// ─── fetchAllPlaylists ────────────────────────────────────────────────────────
-async function _fetchAllPlaylists(token) {
-	const all = []; const seen = new Set();
-	const add = (items) => { if (!items) return; for (const pl of items) { if (!pl?.id || seen.has(pl.id)) continue; seen.add(pl.id); all.push(pl); } };
-	try {
-		let url = 'https://api.spotify.com/v1/me/playlists?limit=50'; let pages = 0;
-		while (url && pages < 10) { const d = await _spFetch(url, token); add(d?.items); url = d?.next || null; pages++; }
-	} catch (e) { console.warn('Playlists:', e); }
-	const curatedTerms = ['Daily Mix 1','Daily Mix 2','Daily Mix 3','Daily Mix 4','Daily Mix 5','Daily Mix 6','daylist','DJ','Discover Weekly','Release Radar','On Repeat','Repeat Rewind','Your Top Songs'];
-	await Promise.allSettled(curatedTerms.map(async (term) => {
-		try {
-			const d = await _spFetch(`https://api.spotify.com/v1/search?q=${encodeURIComponent(term)}&type=playlist&limit=5`, token);
-			add((d?.playlists?.items || []).filter(pl => pl?.owner?.id === 'spotify' || pl?.owner?.display_name?.toLowerCase() === 'spotify'));
-		} catch {}
-	}));
-	const ORDER = ['daily mix','daylist',' dj','discover weekly','release radar','on repeat','repeat rewind','your top songs'];
-	all.sort((a, b) => {
-		const aS = a.owner?.id === 'spotify' ? 1 : 0; const bS = b.owner?.id === 'spotify' ? 1 : 0;
-		if (aS !== bS) return bS - aS;
-		const aN = (a.name||'').toLowerCase(); const bN = (b.name||'').toLowerCase();
-		const aI = ORDER.findIndex(k => aN.includes(k)); const bI = ORDER.findIndex(k => bN.includes(k));
-		if (aI !== -1 && bI !== -1) return aI - bI; if (aI !== -1) return -1; if (bI !== -1) return 1;
-		return aN.localeCompare(bN);
-	});
-	return all;
-}
-
-// ─── useSpotify ───────────────────────────────────────────────────────────────
-function useSpotify({ roomId, clientId, redirectUri }) {
-	const [token,            setToken]            = useState(() => sessionStorage.getItem('sp_token') || null);
-	const [player,           setPlayer]           = useState(null);
-	const [deviceId,         setDeviceId]         = useState(null);
-	const [playerState,      setPlayerState]      = useState(null);
-	const [musicSync,        setMusicSync]        = useState(null);
-	const [playlists,        setPlaylists]        = useState([]);
-	const [loadingPlaylists, setLoadingPlaylists] = useState(false);
-	const [sdkReady,         setSdkReady]         = useState(false);
-	const [connecting,       setConnecting]       = useState(false);
-	const [error,            setError]            = useState(null);
-
-	const suppressSync = useRef(false);
-	const lastSentRef  = useRef(null);
-	const isSyncing    = useRef(false);
-
-	useEffect(() => {
-		const params = new URLSearchParams(window.location.search);
-		const code = params.get('code'); const verifier = sessionStorage.getItem('sp_verifier');
-		if (!code || !verifier) return;
-		window.history.replaceState({}, '', window.location.pathname);
-		fetch('https://accounts.spotify.com/api/token', {
-			method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-			body: new URLSearchParams({ client_id: clientId, grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: verifier }),
-		}).then(r => r.json()).then(d => {
-			if (d.access_token) {
-				sessionStorage.setItem('sp_token', d.access_token);
-				if (d.refresh_token) sessionStorage.setItem('sp_refresh', d.refresh_token);
-				setToken(d.access_token); setError(null);
-			} else { setError('Spotify auth failed: ' + (d.error_description || d.error || 'unknown')); }
-			sessionStorage.removeItem('sp_verifier');
-		}).catch(e => setError('Token exchange failed: ' + e.message));
-	}, [clientId, redirectUri]);
-
-	useEffect(() => {
-		if (!token) return;
-		if (window.Spotify) { setSdkReady(true); return; }
-		window.onSpotifyWebPlaybackSDKReady = () => setSdkReady(true);
-		if (!document.getElementById('spotify-sdk')) {
-			const s = document.createElement('script');
-			s.id = 'spotify-sdk'; s.src = 'https://sdk.scdn.co/spotify-player.js';
-			document.head.appendChild(s);
-		}
-	}, [token]);
-
-	useEffect(() => {
-		if (!sdkReady || !token) return;
-		const p = new window.Spotify.Player({ name: 'PageTurn 📚', getOAuthToken: cb => cb(token), volume: 0.6 });
-
-		p.addListener('ready',     ({ device_id }) => { setDeviceId(device_id); setConnecting(false); });
-		p.addListener('not_ready', () => setDeviceId(null));
-		p.addListener('player_state_changed', (state) => {
-			if (!state) return;
-			setPlayerState(state);
-			if (suppressSync.current) {
-				const track = state.track_window?.current_track;
-				if (!track) return;
-				const payload = {
-					trackUri: track.uri, trackName: track.name,
-					artistName: track.artists?.[0]?.name || '',
-					albumArt: track.album?.images?.[0]?.url || '',
-					albumName: track.album?.name || '',
-					isPlaying: !state.paused,
-					position: state.position, duration: state.duration || 0,
-					sentAt: Date.now(),
-				};
-				const last = lastSentRef.current;
-				const changed = !last || last.trackUri !== payload.trackUri || last.isPlaying !== payload.isPlaying || Math.abs((last.position||0) - payload.position) > 3000;
-				if (changed) { lastSentRef.current = payload; saveMusicState(roomId, payload).catch(console.error); }
-			}
-		});
-		p.addListener('initialization_error', ({ message }) => setError(message));
-		p.addListener('authentication_error', ({ message }) => { setError(message); sessionStorage.removeItem('sp_token'); setToken(null); });
-		p.addListener('account_error', ({ message }) => setError('Spotify Premium required. ' + message));
-
-		setConnecting(true); p.connect(); setPlayer(p);
-		return () => p.disconnect();
-	}, [sdkReady, token, roomId]);
-
-	useEffect(() => {
-		if (!token) return;
-		setLoadingPlaylists(true);
-		_fetchAllPlaylists(token).then(setPlaylists).catch(e => console.error('Playlist fetch:', e)).finally(() => setLoadingPlaylists(false));
-	}, [token]);
-
-	useEffect(() => {
-		if (!roomId) return;
-		return subscribeMusicState(roomId, setMusicSync);
-	}, [roomId]);
-
-	useEffect(() => {
-		if (!musicSync || !deviceId || !token) return;
-		if (suppressSync.current || isSyncing.current) return;
-		const age = Date.now() - (musicSync.sentAt || 0);
-		if (age > 30000) return;
-		const localTrack = playerState?.track_window?.current_track?.uri;
-		const localPaused = playerState?.paused;
-		if (localTrack === musicSync.trackUri && localPaused === !musicSync.isPlaying) return;
-		isSyncing.current = true;
-		(async () => {
-			try {
-				const drift = Date.now() - (musicSync.sentAt || Date.now());
-				const position = Math.max(0, (musicSync.position || 0) + drift);
-				await fetch('https://api.spotify.com/v1/me/player', { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ device_ids: [deviceId], play: false }) });
-				await new Promise(r => setTimeout(r, 300));
-				await fetch(`https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`, { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ uris: [musicSync.trackUri], position_ms: position }) });
-				if (!musicSync.isPlaying) { await new Promise(r => setTimeout(r, 400)); await fetch('https://api.spotify.com/v1/me/player/pause', { method: 'PUT', headers: { Authorization: `Bearer ${token}` } }); }
-			} catch (e) { console.error('Sync apply:', e); } finally { isSyncing.current = false; }
-		})();
-	}, [musicSync?.trackUri, musicSync?.isPlaying, musicSync?.sentAt, deviceId, token]);
-
-	const login = useCallback(async () => {
-		const verifier = _rand(64); const challenge = await _challenge(verifier);
-		sessionStorage.setItem('sp_verifier', verifier);
-		window.location.href = `https://accounts.spotify.com/authorize?` + new URLSearchParams({ client_id: clientId, response_type: 'code', redirect_uri: redirectUri, scope: SP_SCOPES, code_challenge_method: 'S256', code_challenge: challenge });
-	}, [clientId, redirectUri]);
-
-	const logout = useCallback(() => {
-		['sp_token','sp_refresh'].forEach(k => sessionStorage.removeItem(k));
-		setToken(null); setPlayer(null); setDeviceId(null); setPlayerState(null); setPlaylists([]);
-		player?.disconnect();
-	}, [player]);
-
-	const togglePlay   = useCallback(async () => { suppressSync.current = true; try { await player?.togglePlay(); } finally { setTimeout(() => { suppressSync.current = false; }, 3000); } }, [player]);
-	const nextTrack    = useCallback(async () => { suppressSync.current = true; try { await player?.nextTrack(); }  finally { setTimeout(() => { suppressSync.current = false; }, 3000); } }, [player]);
-	const prevTrack    = useCallback(async () => { suppressSync.current = true; try { await player?.previousTrack(); } finally { setTimeout(() => { suppressSync.current = false; }, 3000); } }, [player]);
-	const setVolume    = useCallback((v) => player?.setVolume(v), [player]);
-
-	const playPlaylist = useCallback(async (contextUri) => {
-		if (!token || !deviceId) return;
-		suppressSync.current = true;
-		try {
-			await fetch(`https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`, { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ context_uri: contextUri }) });
-		} finally { setTimeout(() => { suppressSync.current = false; }, 3000); }
-	}, [token, deviceId]);
-
-	return { token, login, logout, player, deviceId, connecting, playerState, musicSync, playlists, loadingPlaylists, sdkReady, error, playPlaylist, togglePlay, nextTrack, prevTrack, setVolume };
-}
-
 // ─── Music Sidebar ────────────────────────────────────────────────────────────
-function MusicSidebar({ roomId, onClose, isMobile }) {
-	const clientId    = import.meta.env.VITE_SPOTIFY_CLIENT_ID || '';
-	const redirectUri = import.meta.env.VITE_SPOTIFY_REDIRECT  || window.location.origin + '/';
-	const sp = useSpotify({ roomId, clientId, redirectUri });
+// A view only: the player and sync live in useSpotify, owned by ReaderPage.
+function MusicSidebar({ sp, onClose, isMobile }) {
+	const clientId = sp.clientIdSet;
 
 	const [volume,       setVolumeLocal] = useState(0.6);
 	const [seeking,      setSeeking]     = useState(false);
 	const [seekVal,      setSeekVal]     = useState(0);
 	const [showPlaylists,setShowPlaylists] = useState(false);
+	const [query,        setQuery]       = useState('');
+	const [results,      setResults]     = useState({ q: '', items: [], error: null });
+	const searchTimer = useRef(null);
+	useEffect(() => () => clearTimeout(searchTimer.current), []);
+
+	// Song search, 400 ms after the last keystroke. Results for an older query are dropped.
+	const onQuery = (q) => {
+		setQuery(q);
+		clearTimeout(searchTimer.current);
+		const term = q.trim();
+		if (!term) { setResults({ q: '', items: [], error: null }); return; }
+		searchTimer.current = setTimeout(() => {
+			searchTracks(term)
+				.then(items => setResults(r => (term === q.trim() ? { q: term, items, error: null } : r)))
+				.catch(e => setResults({ q: term, items: [], error: "Couldn't search Spotify: " + e.message }));
+		}, 400);
+	};
 
 	const localTrack  = sp.playerState?.track_window?.current_track;
-	const isPlaying   = sp.token ? !(sp.playerState?.paused ?? true) : false;
+	const isPlaying   = sp.signedIn ? !(sp.playerState?.paused ?? true) : false;
 	const position    = sp.playerState?.position    || 0;
 	const duration    = sp.playerState?.duration    || 0;
-	const isLocal     = !!sp.token && !!localTrack;
+	const isLocal     = !!sp.signedIn && !!localTrack;
 
 	const syncedTrack = sp.musicSync;
 	const display = isLocal
@@ -1634,8 +1590,8 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 			albumArt: syncedTrack.albumArt,
 			albumName:syncedTrack.albumName,
 			isPlaying:syncedTrack.isPlaying,
-			position: syncedTrack.position || 0,
-			duration: syncedTrack.duration  || 0,
+			position: syncedTrack.positionMs ?? syncedTrack.position ?? 0,
+			duration: syncedTrack.durationMs ?? syncedTrack.duration ?? 0,
 		}
 		: null;
 
@@ -1644,9 +1600,9 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 
 	const handleVolume = (v) => { setVolumeLocal(v); sp.setVolume(v); };
 	const handleSeekCommit = (ms) => {
-		if (!isLocal || !sp.deviceId || !sp.token) return;
+		if (!isLocal || !sp.deviceId) return;
 		setSeeking(false);
-		fetch(`https://api.spotify.com/v1/me/player/seek?position_ms=${ms}`, { method: 'PUT', headers: { Authorization: `Bearer ${sp.token}` } }).catch(console.error);
+		sp.seek(ms);
 	};
 
 	const wrapStyle = { background: '#0d0d0d', display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' };
@@ -1662,7 +1618,7 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 			<div style={{ position: 'relative', zIndex: 2, padding: '0.9rem 1rem', display: 'flex', alignItems: 'center', gap: '0.65rem', borderBottom: '1px solid rgba(255,255,255,0.06)', background: 'rgba(13,13,13,0.55)', backdropFilter: 'blur(20px)', flexShrink: 0 }}>
 				<SpotifyLogo size="18" color="#1DB954" />
 				<span style={{ flex: 1, color: '#fff', fontFamily: "'Lora',serif", fontWeight: 700, fontSize: '0.92rem' }}>Music</span>
-				{sp.token && (
+				{sp.signedIn && (
 					<>
 						<button
 							onClick={() => setShowPlaylists(v => !v)}
@@ -1682,7 +1638,14 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 				<button onClick={onClose} className="sp-btn" style={{ width: 30, height: 30, color: '#777', background: 'rgba(255,255,255,0.07)', borderRadius: '50%', fontSize: '0.82rem' }}>✕</button>
 			</div>
 
-			{!sp.token ? (
+			{sp.signedIn && sp.error && (
+				<div role="alert" style={{ position: 'relative', zIndex: 2, background: '#fdf0ee', borderBottom: '1px solid #e8a090', color: '#c0392b', padding: '6px 1rem', fontSize: '0.78rem', fontWeight: 600, flexShrink: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+					<span style={{ flex: 1 }}>⚠️ {sp.error}</span>
+					<button onClick={sp.clearError} aria-label="Dismiss" style={{ color: '#c0392b', fontWeight: 700, cursor: 'pointer' }}>✕</button>
+				</div>
+			)}
+
+			{!sp.signedIn ? (
 				<div style={{ position: 'relative', zIndex: 1, flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '2rem 1.75rem', gap: '1.5rem', textAlign: 'center', overflowY: 'auto' }}>
 					<div style={{ width: 80, height: 80, borderRadius: '50%', background: 'linear-gradient(135deg,#1DB954 0%,#0f7a35 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 0 0 0 rgba(29,185,84,0.4)', animation: 'spPulse 2.4s ease-in-out infinite', flexShrink: 0 }}>
 						<SpotifyLogo size="40" color="#fff" />
@@ -1697,13 +1660,14 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 						</div>
 					)}
 					{sp.error && (
-						<div style={{ width: '100%', background: 'rgba(224,92,74,0.1)', border: '1px solid rgba(224,92,74,0.25)', borderRadius: 10, padding: '0.65rem 0.9rem' }}>
-							<p style={{ color: '#e05c4a', fontSize: '0.73rem' }}>⚠ {sp.error}</p>
+						<div role="alert" style={{ width: '100%', background: '#fdf0ee', border: '1px solid #e8a090', borderRadius: 10, color: '#c0392b', padding: '6px 1rem', fontSize: '0.78rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.5rem', textAlign: 'left' }}>
+							<span style={{ flex: 1 }}>⚠️ {sp.error}</span>
+							<button onClick={sp.clearError} aria-label="Dismiss" style={{ color: '#c0392b', fontWeight: 700, cursor: 'pointer' }}>✕</button>
 						</div>
 					)}
-					<button onClick={sp.login} disabled={!clientId}
+					<button onClick={sp.login} disabled={!clientId || sp.connecting}
 						style={{ background: clientId ? '#1DB954' : '#2a2a2a', color: '#fff', border: 'none', borderRadius: 100, padding: '0.85rem 2.5rem', fontWeight: 800, fontSize: '0.92rem', cursor: clientId ? 'pointer' : 'not-allowed', boxShadow: clientId ? '0 4px 24px rgba(29,185,84,0.45)' : 'none', fontFamily: "'Lora',serif", letterSpacing: '0.03em', transition: 'all 0.18s' }}>
-						Connect with Spotify
+						{sp.connecting ? 'Connecting…' : sp.needsReconnect ? 'Reconnect Spotify' : 'Connect with Spotify'}
 					</button>
 					{syncedTrack && (
 						<div style={{ width: '100%', background: '#181818', border: '1px solid #2a2a2a', borderRadius: 14, padding: '0.9rem', display: 'flex', alignItems: 'center', gap: '0.9rem' }}>
@@ -1719,14 +1683,50 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 
 			) : showPlaylists ? (
 				<div style={{ position: 'relative', zIndex: 1, flex: 1, overflowY: 'auto', padding: '0.5rem 0' }}>
+					<div style={{ padding: '0.25rem 1rem 0.5rem' }}>
+						<input
+							type="search" value={query} onChange={e => onQuery(e.target.value)}
+							placeholder="Search songs" aria-label="Search songs"
+							style={{ width: '100%', background: '#1f1f1f', color: '#fff', border: '1px solid #2e2e2e', borderRadius: 100, padding: '0.5rem 0.9rem', fontSize: '0.8rem' }} />
+					</div>
+					{query.trim() && (
+						<div style={{ paddingBottom: '0.5rem', borderBottom: '1px solid rgba(255,255,255,0.06)', marginBottom: '0.5rem' }}>
+							{results.error ? (
+								<p role="alert" style={{ color: '#e05c4a', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>⚠️ {results.error}</p>
+							) : results.q !== query.trim() ? (
+								<p style={{ color: '#555', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>Searching…</p>
+							) : results.items.length === 0 ? (
+								<p style={{ color: '#555', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>No songs found.</p>
+							) : results.items.map(t => (
+								<button
+									key={t.id}
+									onClick={() => { sp.playTrack(t.uri); setShowPlaylists(false); haptic(8); }}
+									style={{ width: '100%', display: 'flex', alignItems: 'center', gap: '0.75rem', padding: '0.45rem 1rem', background: 'none', border: 'none', cursor: 'pointer', textAlign: 'left' }}
+									onMouseOver={e => e.currentTarget.style.background = 'rgba(255,255,255,0.05)'}
+									onMouseOut={e =>  e.currentTarget.style.background = 'none'}>
+									<div style={{ width: 36, height: 36, borderRadius: 4, overflow: 'hidden', background: '#1f1f1f', flexShrink: 0 }}>
+										{t.album?.images?.[0]?.url && <img src={t.album.images[t.album.images.length - 1].url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}
+									</div>
+									<div style={{ flex: 1, minWidth: 0 }}>
+										<p style={{ color: '#fff', fontSize: '0.8rem', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.name}</p>
+										<p style={{ color: '#555', fontSize: '0.68rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.artists?.map(a => a.name).join(', ')}</p>
+									</div>
+								</button>
+							))}
+						</div>
+					)}
+					{sp.playlistsError && <p role="alert" style={{ color: '#e05c4a', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>⚠️ {sp.playlistsError}</p>}
 					{sp.loadingPlaylists ? (
 						<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '3rem', gap: '0.75rem', flexDirection: 'column' }}>
 							<div style={{ width: 24, height: 24, border: '2.5px solid rgba(29,185,84,0.3)', borderTopColor: '#1DB954', borderRadius: '50%', animation: 'spSpin 0.8s linear infinite' }} />
 							<p style={{ color: '#555', fontSize: '0.78rem' }}>Loading playlists…</p>
 						</div>
-					) : sp.playlists.length === 0 ? (
+					) : sp.playlistSections.length === 0 ? (
 						<p style={{ color: '#555', textAlign: 'center', padding: '2rem', fontSize: '0.82rem' }}>No playlists found.</p>
-					) : sp.playlists.map(pl => (
+					) : sp.playlistSections.map(sec => (
+						<section key={sec.title}>
+						<p style={{ color: '#888', fontSize: '0.62rem', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', padding: '0.6rem 1rem 0.3rem' }}>{sec.title}</p>
+						{sec.items.map(pl => (
 						<button
 							key={pl.id}
 							onClick={() => { sp.playPlaylist(pl.uri); setShowPlaylists(false); haptic(8); }}
@@ -1742,10 +1742,12 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 								<p style={{ color: '#fff', fontSize: '0.82rem', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{pl.name}</p>
 								<p style={{ color: '#555', fontSize: '0.68rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
 									{pl.owner?.id === 'spotify' ? '✦ Spotify' : pl.owner?.display_name || ''}
-									{pl.tracks?.total ? ` · ${pl.tracks.total} tracks` : ''}
+									{playlistTrackCount(pl) ? ` · ${playlistTrackCount(pl)} tracks` : ''}
 								</p>
 							</div>
 						</button>
+						))}
+						</section>
 					))}
 				</div>
 
@@ -1756,12 +1758,11 @@ function MusicSidebar({ roomId, onClose, isMobile }) {
 					<p style={{ color: '#3a3a3a', fontSize: '0.68rem' }}>Open Spotify on any device first</p>
 				</div>
 
-			) : sp.token && !sp.deviceId ? (
+			) : sp.signedIn && !sp.deviceId ? (
 				<div style={{ position: 'relative', zIndex: 1, flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '1rem', padding: '2rem', textAlign: 'center' }}>
 					<div style={{ fontSize: '2.5rem', animation: 'floatBob 3s ease-in-out infinite' }}>📱</div>
 					<p style={{ color: '#fff', fontWeight: 700, fontFamily: "'Lora',serif", fontSize: '1rem' }}>Open Spotify</p>
 					<p style={{ color: '#555', fontSize: '0.8rem', lineHeight: 1.75, maxWidth: 240 }}>Open the Spotify app on any device and start playing something. PageTurn will appear as a connected device.</p>
-					{sp.error && <p style={{ color: '#e05c4a', fontSize: '0.73rem' }}>⚠ {sp.error}</p>}
 				</div>
 
 			) : display ? (
@@ -1888,7 +1889,9 @@ async function extractChapters(pdfDoc) {
 					const dest = typeof item.dest === 'string' ? await pdfDoc.getDestination(item.dest) : item.dest;
 					if (dest) { const ref = dest[0]; pageNum = (await pdfDoc.getPageIndex(ref)) + 1; }
 				}
-			} catch {}
+			} catch {
+				// A broken outline entry: skip it, keep the rest of the chapters.
+			}
 			if (pageNum !== null && item.title?.trim()) chapters.push({ title: item.title.trim(), page: pageNum, level });
 			if (item.items?.length) { for (const child of item.items) await resolveItem(child, level + 1); }
 		};
@@ -1905,8 +1908,13 @@ export default function ReaderPage() {
 	const isMobile = useIsMobile();
 	const isOnline = useOnline();
 	useWakeLock();
-	const { session, navigate, setSession, user } = useApp();
+	const { session, navigate, setSession } = useApp();
 	const { userId, name, color, roomId, partner } = session || {};
+
+	// Spotify lives here, not in the music panel, so music keeps playing (and
+	// syncing) while the panel is closed. It disconnects when you leave the room.
+	const spotify = useSpotify({ roomId, myUserId: userId, session });
+	const spotifyPlaying = !!spotify.playerState && !spotify.playerState.paused;
 
 	const [pdfDoc, setPdfDoc] = useState(null);
 	const [totalPages, setTotalPages] = useState(0);
@@ -1917,40 +1925,46 @@ export default function ReaderPage() {
 	const [ending, setEnding] = useState(false);
 	const [chapters, setChapters] = useState([]);
 	const [tocOpen, setTocOpen] = useState(false);
-	const [musicOpen, setMusicOpen] = useState(false);
+	// Opened straight away when coming back from Spotify sign-in to this room.
+	const [musicOpen, setMusicOpen] = useState(() => shouldOpenMusic(roomId));
+	useEffect(() => { clearOpenMusic(); }, []);
 	const [jumpOpen, setJumpOpen] = useState(false);
 	const [theme, setTheme] = useState(0);
-	const [turnDir, setTurnDir] = useState(null);
 	const [floatingReactions, setFloatingReactions] = useState([]);
-	const { zoom, resetZoom, pinchHandlers } = usePinchZoom(isMobile);
+
+	// The book as stored in the session when the download starts; reading it
+	// through an effect event keeps a later session change (e.g. the title we
+	// save below) from starting a second download.
+	const readSessionBook = useEffectEvent(() => session?.book);
 
 	useEffect(() => {
 		if (!roomId) return;
 		let alive = true;
 		setPdfLoading(true); setPdfError(''); setDownloadPct(0);
+		const book = readSessionBook();
+		const pdfjsReady = loadPdfjs(); // in parallel with the download
+		pdfjsReady.catch(() => { /* reported below, where it is awaited */ });
 		(async () => {
 			try {
-				let totalChunks = session?.book?.totalChunks;
-				let title = session?.book?.title;
+				let totalChunks = book?.totalChunks;
+				let title = book?.title;
 				if (!totalChunks) {
 					const room = await getRoom(roomId);
 					if (!room?.totalChunks) { if (alive) setPdfError('No PDF found for this room.'); return; }
 					totalChunks = room.totalChunks; title = room.bookTitle;
 					if (alive) setSession((s) => ({ ...s, hostId: s.hostId || room.hostId, book: { ...s?.book, totalChunks, title } }));
 				}
-				const base64 = await downloadPdfChunked(roomId, totalChunks, (pct) => { if (alive) setDownloadPct(pct); });
-				const binary = atob(base64);
-				const bytes = new Uint8Array(binary.length);
-				for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+				const bytes = await downloadPdfChunked(roomId, totalChunks, (pct) => { if (alive) setDownloadPct(pct); });
+				const pdfjs = await pdfjsReady;
 				const pdfDocument = await pdfjs.getDocument({ data: bytes }).promise;
 				if (alive) { setPdfDoc(pdfDocument); setTotalPages(pdfDocument.numPages); const chs = await extractChapters(pdfDocument); if (alive) setChapters(chs); }
 			} catch (e) { console.error(e); if (alive) setPdfError(`Failed to load PDF: ${e.message}`); }
 			finally { if (alive) setPdfLoading(false); }
 		})();
 		return () => { alive = false; };
-	}, [roomId]);
+	}, [roomId, setSession]);
 
-	const { myPage, partnerPage, messages, savePage, sendMessage: firebaseSend, loaded, livePartner } = useRoom({
+	const { myPage, partnerPage, messages, savePage, sendMessage: firebaseSend, loaded, livePartner, roomEnded, partnerTyping, notifyTyping, stopTyping, toggleReaction } = useRoom({
 		roomId, myUserId: userId, partnerUserId: partner?.userId && partner.userId !== 'pending' ? partner.userId : null, myName: name, myColor: color,
 	});
 
@@ -1965,12 +1979,18 @@ export default function ReaderPage() {
 	const [swipeHint, setSwipeHint] = useState(null);
 	const prevMsgCount = useRef(0);
 	const scrollRef = useRef();
-	const restoredRef = useRef(false);
+	const [restored, setRestored] = useState(false);
 	const lastTapRef = useRef(0);
+	const tapRef = useRef(null); // the current touch, to tell taps from drags/pinches
+	const stageRef = useRef(null);
+	const { zoom, zoomRef, transformRef, resetZoom } = usePinchZoom({ enabled: isMobile, ready: !!pdfDoc, scrollRef, stageRef });
 
-	useEffect(() => {
-		if (loaded && !restoredRef.current) { restoredRef.current = true; const p = Math.max(1, Math.min(myPage + 1, totalPages || 9999)); setCurrentPage(p); }
-	}, [loaded, totalPages]);
+	// Once my saved page has loaded, open the book there (once per visit).
+	// Done during render, React's pattern for adjusting state to new data.
+	if (loaded && !restored) {
+		setRestored(true);
+		setCurrentPage(Math.max(1, Math.min(myPage + 1, totalPages || 9999)));
+	}
 
 	useEffect(() => {
 		if (messages.length > prevMsgCount.current) {
@@ -1989,31 +2009,58 @@ export default function ReaderPage() {
 
 	const cycleTheme = useCallback(() => setTheme(t => (t + 1) % 3), []);
 
-	const goToPage = useCallback((p, dir = null) => {
+	const goToPage = useCallback((p) => {
 		if (totalPages === 0) return;
 		const next = Math.max(1, Math.min(totalPages, p));
-		setTurnDir(dir);
 		setCurrentPage(next);
 		savePage(next - 1);
 		haptic(6);
-		setTimeout(() => setTurnDir(null), 300);
 	}, [totalPages, savePage]);
+
+	// ── End Room (host only) ──
+	// Confirmation comes from <EndRoomDialog>. On success, navigate('home') clears
+	// the session and page like the other screens do.
+	const [endError, setEndError] = useState('');
+	const handleEndRoom = async () => {
+		setShowEndDialog(false);
+		if (!_amHost || ending || !roomId) return;
+		setEnding(true);
+		setEndError('');
+		try {
+			await deleteRoom(roomId);
+			navigate('home');
+		} catch (e) {
+			console.error('End room failed:', e);
+			setEndError("Couldn't end the room. Check your connection and try again.");
+			setEnding(false);
+		}
+	};
+
+	// Partner (or a stale session): the room doc is gone, so leave after a moment.
+	const showRoomEnded = roomEnded && !ending;
+	const goHome = useEffectEvent(() => navigate('home'));
+	useEffect(() => {
+		if (!showRoomEnded) return;
+		const t = setTimeout(goHome, 3500);
+		return () => clearTimeout(t);
+	}, [showRoomEnded]);
 
 	const syncToPartner = () => { goToPage(partnerPage + 1); setSyncFlash(true); setTimeout(() => setSyncFlash(false), 2000); };
 
+	// Swipes turn pages only at 1x; when zoomed, a drag pans the page instead.
 	const handleSwipeLeft = useCallback(() => {
-		if (!isMobile || totalPages === 0) return;
-		goToPage(currentPage + 1, 'left');
+		if (!isMobile || totalPages === 0 || zoomRef.current > 1) return;
+		goToPage(currentPage + 1);
 		setSwipeHint('left');
 		setTimeout(() => setSwipeHint(null), 500);
-	}, [isMobile, totalPages, currentPage, goToPage]);
+	}, [isMobile, totalPages, currentPage, goToPage, zoomRef]);
 
 	const handleSwipeRight = useCallback(() => {
-		if (!isMobile || totalPages === 0) return;
-		goToPage(currentPage - 1, 'right');
+		if (!isMobile || totalPages === 0 || zoomRef.current > 1) return;
+		goToPage(currentPage - 1);
 		setSwipeHint('right');
 		setTimeout(() => setSwipeHint(null), 500);
-	}, [isMobile, totalPages, currentPage, goToPage]);
+	}, [isMobile, totalPages, currentPage, goToPage, zoomRef]);
 
 	const swipeHandlers = useSwipe(handleSwipeLeft, handleSwipeRight);
 
@@ -2021,6 +2068,8 @@ export default function ReaderPage() {
 		if (!isMobile) return;
 		const now = Date.now();
 		if (now - lastTapRef.current < 350) {
+			// Double-tap while zoomed: back to 1x.
+			if (zoomRef.current > 1) { resetZoom(); lastTapRef.current = 0; return; }
 			const t = e.changedTouches?.[0] || e;
 			const emoji = ['❤️','🔥','😂','🤯'][Math.floor(Math.random() * 4)];
 			const id = Date.now();
@@ -2029,14 +2078,28 @@ export default function ReaderPage() {
 			setTimeout(() => setFloatingReactions(r => r.filter(x => x.id !== id)), 1300);
 		}
 		lastTapRef.current = now;
-	}, [isMobile]);
+	}, [isMobile, zoomRef, resetZoom]);
+
+	const handleTouchStart = useCallback((e) => {
+		swipeHandlers.onTouchStart(e);
+		const t = e.touches[0];
+		if (e.touches.length === 1) tapRef.current = { x: t.clientX, y: t.clientY, multi: false };
+		else if (tapRef.current) tapRef.current.multi = true;
+	}, [swipeHandlers]);
 
 	const handleTouchEnd = useCallback((e) => {
 		swipeHandlers.onTouchEnd(e);
-		handleDoubleTap(e);
+		// Only a real tap (one finger, barely moved) counts towards a double-tap,
+		// so lifting two fingers after a pinch is not mistaken for one.
+		const tap = tapRef.current;
+		const t = e.changedTouches[0];
+		if (e.touches.length === 0 && tap && !tap.multi && Math.hypot(t.clientX - tap.x, t.clientY - tap.y) < 12) {
+			handleDoubleTap(e);
+		}
+		if (e.touches.length === 0) tapRef.current = null;
 	}, [swipeHandlers, handleDoubleTap]);
 
-	const handleSend = useCallback((text, replyTo = null) => { firebaseSend(text, currentPage - 1, replyTo); }, [firebaseSend, currentPage]);
+	const handleSend = useCallback((text, replyTo, clientId) => firebaseSend(text, currentPage - 1, replyTo ?? null, clientId), [firebaseSend, currentPage]);
 
 	const themeClass = theme === 1 ? 'theme-sepia' : theme === 2 ? 'theme-dark' : '';
 
@@ -2055,11 +2118,30 @@ export default function ReaderPage() {
 		);
 	}
 
+	if (showRoomEnded) {
+		return (
+			<div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--paper)', gap: '1rem', flexDirection: 'column', padding: '2rem', textAlign: 'center' }}>
+				<div style={{ fontSize: '2rem' }}>📕</div>
+				<p style={{ fontFamily: "'Lora', serif", fontSize: '1.2rem', fontWeight: 700, color: 'var(--ink)' }}>
+					{_amHost ? 'This room has ended' : 'The host ended this room'}
+				</p>
+				<p style={{ color: 'var(--ink-faint)', fontStyle: 'italic', fontSize: '0.88rem' }}>Taking you back home…</p>
+				<button onClick={() => navigate('home')} style={{ color: 'var(--amber)', fontWeight: 600, border: '1.5px solid var(--amber)', borderRadius: 100, padding: '0.5rem 1.25rem', background: 'none', cursor: 'pointer' }}>← Go Home now</button>
+			</div>
+		);
+	}
+
 	return (
 		<div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--paper)', overflow: 'hidden' }}>
 			{showEndDialog && <EndRoomDialog onConfirm={handleEndRoom} onCancel={() => setShowEndDialog(false)} />}
 			{jumpOpen && <JumpModal currentPage={currentPage} totalPages={totalPages} onJump={p => goToPage(p)} onClose={() => setJumpOpen(false)} />}
 			<FloatingReactions items={floatingReactions} />
+			{endError && (
+				<div role="alert" style={{ background: '#fdf0ee', borderBottom: '1px solid #e8a090', color: '#c0392b', padding: '6px 1rem', fontSize: '0.78rem', fontWeight: 600, flexShrink: 0, zIndex: 30, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+					<span style={{ flex: 1 }}>⚠️ {endError}</span>
+					<button onClick={() => setEndError('')} aria-label="Dismiss" style={{ color: '#c0392b', fontWeight: 700, cursor: 'pointer' }}>✕</button>
+				</div>
+			)}
 			{!isOnline && <div className="offline-banner" style={{ background: '#e05c4a', color: '#fff', padding: '6px 1rem', textAlign: 'center', fontSize: '0.75rem', fontWeight: 600, flexShrink: 0, zIndex: 30 }}>📡 No internet — sync paused</div>}
 
 			{/* Top bar */}
@@ -2128,7 +2210,7 @@ export default function ReaderPage() {
 					<div
 						style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' }}
 						{...(isMobile ? {
-							onTouchStart: swipeHandlers.onTouchStart,
+							onTouchStart: handleTouchStart,
 							onTouchMove: swipeHandlers.onTouchMove,
 							onTouchEnd: handleTouchEnd,
 						} : {})}>
@@ -2143,7 +2225,7 @@ export default function ReaderPage() {
 							</div>
 						)}
 
-						<div ref={scrollRef} className="reader-scroll" style={{ flex: 1, overflowY: 'auto' }}>
+						<div ref={scrollRef} className="reader-scroll" style={{ flex: 1, overflow: 'auto', ...(isMobile ? { touchAction: 'pan-x pan-y' } : {}) }}>
 							{pdfLoading ? (
 								<div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', gap: '1rem', minHeight: 300, padding: '2rem' }}>
 									<div style={{ width: 32, height: 32, border: '3px solid var(--paper-deep)', borderTopColor: 'var(--amber)', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }} />
@@ -2165,7 +2247,7 @@ export default function ReaderPage() {
 									<button onClick={() => navigate('home')} style={{ color: 'var(--amber)', fontWeight: 600, border: '1.5px solid var(--amber)', borderRadius: 100, padding: '0.5rem 1.25rem', background: 'none', cursor: 'pointer' }}>← Go Home</button>
 								</div>
 							) : pdfDoc ? (
-								<PdfPage pdfDoc={pdfDoc} pageNum={currentPage} zoom={zoom} themeClass={themeClass} />
+								<PdfPage pdfDoc={pdfDoc} pageNum={currentPage} zoom={zoom} themeClass={themeClass} scrollRef={scrollRef} stageRef={stageRef} transformRef={transformRef} />
 							) : null}
 						</div>
 					</div>
@@ -2214,13 +2296,16 @@ export default function ReaderPage() {
 						onSend={handleSend}
 						onClose={() => setChatOpen(false)}
 						isMobile={isMobile}
-						bookTitle={bookTitle}
+						partnerTyping={partnerTyping}
+						onTyping={notifyTyping}
+						onTypingStop={stopTyping}
+						onReact={toggleReaction}
 					/>
 				)}
 
 				{musicOpen && (
 					<MusicSidebar
-						roomId={roomId}
+						sp={spotify}
 						onClose={() => setMusicOpen(false)}
 						isMobile={isMobile}
 					/>
@@ -2233,7 +2318,7 @@ export default function ReaderPage() {
 				unreadCount={unreadCount} onOpenChat={openChat} onOpenToc={openToc} onOpenMusic={openMusic}
 				tocOpen={tocOpen} chatOpen={chatOpen} musicOpen={musicOpen}
 				toast={toast} onDismissToast={() => setToast(null)}
-				hasChapters={chapters.length > 0} spotifyConnected={musicOpen} nowPlaying={musicOpen}
+				hasChapters={chapters.length > 0} spotifyConnected={spotify.signedIn} nowPlaying={spotifyPlaying}
 				theme={theme} onCycleTheme={cycleTheme}
 			/>
 
@@ -2251,7 +2336,7 @@ export default function ReaderPage() {
 				unreadCount={unreadCount} onOpenChat={openChat} onOpenToc={openToc} onOpenMusic={openMusic}
 				tocOpen={tocOpen} chatOpen={chatOpen} musicOpen={musicOpen}
 				toast={toast} onDismissToast={() => setToast(null)}
-				hasChapters={chapters.length > 0} spotifyConnected={musicOpen} nowPlaying={musicOpen}
+				hasChapters={chapters.length > 0} spotifyConnected={spotify.signedIn}
 				onPrev={() => goToPage(currentPage - 1)} onNext={() => goToPage(currentPage + 1)}
 				totalPages={totalPages}
 			/>

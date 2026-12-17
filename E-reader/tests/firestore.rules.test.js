@@ -1,0 +1,313 @@
+// Firestore security rules tests. Run with: npm run test:rules
+// (starts the Firestore emulator via the Firebase CLI; needs Java 21+).
+import { readFileSync } from 'node:fs';
+import { describe, it, before, after, beforeEach } from 'node:test';
+import {
+	initializeTestEnvironment,
+	assertSucceeds,
+	assertFails,
+} from '@firebase/rules-unit-testing';
+import {
+	doc,
+	getDoc,
+	getDocs,
+	setDoc,
+	updateDoc,
+	deleteDoc,
+	addDoc,
+	collection,
+	writeBatch,
+	serverTimestamp,
+	arrayUnion,
+	arrayRemove,
+	FieldPath,
+} from 'firebase/firestore';
+
+const HOST = 'alice';
+const PARTNER = 'bob';
+const STRANGER = 'carol';
+const OPEN_ROOM = 'OPEN01'; // host alice, no partner yet
+const FULL_ROOM = 'FULL01'; // host alice, partner bob
+
+let testEnv;
+
+const dbFor = (uid) => testEnv.authenticatedContext(uid).firestore();
+
+async function seed() {
+	await testEnv.withSecurityRulesDisabled(async (ctx) => {
+		const db = ctx.firestore();
+		for (const uid of [HOST, PARTNER, STRANGER]) {
+			await setDoc(doc(db, 'users', uid), { displayName: uid, color: '#c2783a', email: `${uid}@example.com` });
+		}
+		await setDoc(doc(db, 'rooms', OPEN_ROOM), {
+			hostId: HOST, hostName: 'Alice', partnerId: null, partnerName: null,
+			bookTitle: 'Book', totalChunks: 1,
+		});
+		await setDoc(doc(db, 'rooms', FULL_ROOM), {
+			hostId: HOST, hostName: 'Alice', partnerId: PARTNER, partnerName: 'Bob',
+			bookTitle: 'Book', totalChunks: 2,
+		});
+		for (const roomId of [OPEN_ROOM, FULL_ROOM]) {
+			await setDoc(doc(db, 'rooms', roomId, 'pdfChunks', '0'), { index: 0, data: 'AAAA' });
+			await setDoc(doc(db, 'rooms', roomId, 'progress', HOST), { currentPage: 3 });
+			await setDoc(doc(db, 'rooms', roomId, 'messages', 'm1'), { userId: HOST, name: 'Alice', text: 'hi' });
+			await setDoc(doc(db, 'rooms', roomId, 'music', 'state'), { isPlaying: false });
+		}
+		await setDoc(doc(db, 'rooms', FULL_ROOM, 'pdfChunks', '1'), { index: 1, data: 'BBBB' });
+		await setDoc(doc(db, 'rooms', FULL_ROOM, 'progress', PARTNER), { currentPage: 5 });
+		await setDoc(doc(db, 'rooms', FULL_ROOM, 'messages', 'm2'), { userId: PARTNER, name: 'Bob', text: 'hey' });
+	});
+}
+
+// Mirrors joinRoom() in src/Db.js.
+async function join(db, roomId, uid, name) {
+	const progressRef = doc(db, 'rooms', roomId, 'progress', uid);
+	const progressSnap = await getDoc(progressRef);
+	const batch = writeBatch(db);
+	batch.update(doc(db, 'rooms', roomId), { partnerId: uid, partnerName: name, updatedAt: serverTimestamp() });
+	if (!progressSnap.exists()) batch.set(progressRef, { currentPage: 0, updatedAt: serverTimestamp() });
+	await batch.commit();
+}
+
+before(async () => {
+	testEnv = await initializeTestEnvironment({
+		projectId: 'demo-pageturn',
+		firestore: { rules: readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8') },
+	});
+});
+after(async () => { await testEnv?.cleanup(); });
+beforeEach(async () => { await testEnv.clearFirestore(); await seed(); });
+
+describe('creating rooms', () => {
+	it('host can create a room with their own progress in one batch (as createRoom does)', async () => {
+		const db = dbFor(HOST);
+		const batch = writeBatch(db);
+		batch.set(doc(db, 'rooms', 'NEW001'), { hostId: HOST, hostName: 'Alice', partnerId: null, partnerName: null, bookTitle: 'B', totalChunks: 0 });
+		batch.set(doc(db, 'rooms', 'NEW001', 'progress', HOST), { currentPage: 0 });
+		await assertSucceeds(batch.commit());
+	});
+	it('cannot create a room for someone else or with a partner already set', async () => {
+		const db = dbFor(STRANGER);
+		await assertFails(setDoc(doc(db, 'rooms', 'NEW002'), { hostId: HOST, partnerId: null }));
+		await assertFails(setDoc(doc(db, 'rooms', 'NEW003'), { hostId: STRANGER, partnerId: PARTNER }));
+	});
+	it("creating over someone else's room code is refused (the app retries with a new code)", async () => {
+		await assertFails(setDoc(doc(dbFor(STRANGER), 'rooms', OPEN_ROOM), { hostId: STRANGER, partnerId: null }));
+	});
+});
+
+describe('a. reading rooms', () => {
+	it('a stranger can get one room by its code', async () => {
+		await assertSucceeds(getDoc(doc(dbFor(STRANGER), 'rooms', OPEN_ROOM)));
+	});
+	it('nobody can list rooms', async () => {
+		await assertFails(getDocs(collection(dbFor(STRANGER), 'rooms')));
+		await assertFails(getDocs(collection(dbFor(HOST), 'rooms')));
+	});
+	it('signed-out users cannot get a room', async () => {
+		await assertFails(getDoc(doc(testEnv.unauthenticatedContext().firestore(), 'rooms', OPEN_ROOM)));
+	});
+});
+
+describe('b. strangers cannot read room contents', () => {
+	for (const [sub, id] of [['pdfChunks', '0'], ['messages', 'm1'], ['progress', HOST], ['music', 'state']]) {
+		it(`cannot get or list ${sub}`, async () => {
+			const db = dbFor(STRANGER);
+			await assertFails(getDoc(doc(db, 'rooms', FULL_ROOM, sub, id)));
+			await assertFails(getDocs(collection(db, 'rooms', FULL_ROOM, sub)));
+		});
+	}
+});
+
+describe('c. joining', () => {
+	it('a stranger can join an empty room as themselves (with their progress doc)', async () => {
+		await assertSucceeds(join(dbFor(STRANGER), OPEN_ROOM, STRANGER, 'Carol'));
+	});
+	it('cannot join when a partner is already set', async () => {
+		await assertFails(join(dbFor(STRANGER), FULL_ROOM, STRANGER, 'Carol'));
+	});
+	it('cannot set partnerId to another user', async () => {
+		await assertFails(updateDoc(doc(dbFor(STRANGER), 'rooms', OPEN_ROOM), { partnerId: PARTNER, partnerName: 'Bob' }));
+	});
+	it('cannot change hostId or any other field while joining', async () => {
+		const ref = doc(dbFor(STRANGER), 'rooms', OPEN_ROOM);
+		await assertFails(updateDoc(ref, { partnerId: STRANGER, partnerName: 'Carol', hostId: STRANGER }));
+		await assertFails(updateDoc(ref, { partnerId: STRANGER, partnerName: 'Carol', bookTitle: 'Mine now' }));
+		await assertFails(updateDoc(ref, { partnerId: STRANGER, partnerName: 'Carol', totalChunks: 99 }));
+	});
+	it('the partner can re-join (re-write their name)', async () => {
+		await assertSucceeds(join(dbFor(PARTNER), FULL_ROOM, PARTNER, 'Bobby'));
+	});
+});
+
+describe('d. host cannot join own room', () => {
+	it('host cannot set themselves as partner', async () => {
+		await assertFails(join(dbFor(HOST), OPEN_ROOM, HOST, 'Alice'));
+	});
+	it('host cannot set or replace the partner', async () => {
+		await assertFails(updateDoc(doc(dbFor(HOST), 'rooms', OPEN_ROOM), { partnerId: STRANGER }));
+		await assertFails(updateDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM), { partnerId: null }));
+	});
+	it('host can still update book fields (setRoomBookUploaded)', async () => {
+		await assertSucceeds(updateDoc(doc(dbFor(HOST), 'rooms', OPEN_ROOM), { totalChunks: 4, updatedAt: serverTimestamp() }));
+	});
+});
+
+describe('e. partner updates', () => {
+	it('partner cannot change hostId or partnerId', async () => {
+		const ref = doc(dbFor(PARTNER), 'rooms', FULL_ROOM);
+		await assertFails(updateDoc(ref, { hostId: PARTNER }));
+		await assertFails(updateDoc(ref, { partnerId: STRANGER }));
+		await assertFails(updateDoc(ref, { partnerId: null }));
+	});
+	it('partner cannot change other room fields', async () => {
+		await assertFails(updateDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM), { totalChunks: 0 }));
+	});
+});
+
+describe('room names stay current (updateMyRoomName)', () => {
+	it('the host can update their own hostName', async () => {
+		await assertSucceeds(updateDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM), { hostName: 'Alicia', updatedAt: serverTimestamp() }));
+	});
+	it('the partner can update their own partnerName', async () => {
+		await assertSucceeds(updateDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM), { partnerName: 'Robert', updatedAt: serverTimestamp() }));
+	});
+	it("neither can rename the other reader", async () => {
+		await assertFails(updateDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM), { partnerName: 'X', updatedAt: serverTimestamp() }));
+		await assertFails(updateDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM), { hostName: 'X', updatedAt: serverTimestamp() }));
+	});
+});
+
+describe('f. pdfChunks', () => {
+	it('only the host can write chunks', async () => {
+		await assertSucceeds(setDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM, 'pdfChunks', '2'), { index: 2, data: 'CC' }));
+		await assertFails(setDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'pdfChunks', '2'), { index: 2, data: 'XX' }));
+		await assertFails(setDoc(doc(dbFor(STRANGER), 'rooms', FULL_ROOM, 'pdfChunks', '2'), { index: 2, data: 'XX' }));
+	});
+	it('the partner can read chunks', async () => {
+		await assertSucceeds(getDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'pdfChunks', '0')));
+	});
+	it('chunks cannot be written before the room exists', async () => {
+		await assertFails(setDoc(doc(dbFor(HOST), 'rooms', 'NOROOM', 'pdfChunks', '0'), { index: 0, data: 'AA' }));
+	});
+});
+
+describe('g. progress', () => {
+	it('a reader can write their own progress but not the other reader\'s', async () => {
+		const db = dbFor(PARTNER);
+		await assertSucceeds(setDoc(doc(db, 'rooms', FULL_ROOM, 'progress', PARTNER), { currentPage: 9 }, { merge: true }));
+		await assertFails(setDoc(doc(db, 'rooms', FULL_ROOM, 'progress', HOST), { currentPage: 0 }, { merge: true }));
+		await assertFails(setDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM, 'progress', PARTNER), { currentPage: 0 }, { merge: true }));
+	});
+	it('both readers can read each other\'s progress', async () => {
+		await assertSucceeds(getDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'progress', HOST)));
+		await assertSucceeds(getDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM, 'progress', PARTNER)));
+	});
+	it('a stranger cannot write progress in a room they are not in', async () => {
+		await assertFails(setDoc(doc(dbFor(STRANGER), 'rooms', FULL_ROOM, 'progress', STRANGER), { currentPage: 1 }));
+	});
+});
+
+describe('h. messages', () => {
+	it('members can post only with their own userId', async () => {
+		await assertSucceeds(addDoc(collection(dbFor(PARTNER), 'rooms', FULL_ROOM, 'messages'), { userId: PARTNER, text: 'ok' }));
+		await assertSucceeds(addDoc(collection(dbFor(HOST), 'rooms', FULL_ROOM, 'messages'), { userId: HOST, text: 'ok' }));
+		await assertFails(addDoc(collection(dbFor(PARTNER), 'rooms', FULL_ROOM, 'messages'), { userId: HOST, text: 'spoof' }));
+	});
+	it('non-members cannot post, even as themselves', async () => {
+		await assertFails(addDoc(collection(dbFor(STRANGER), 'rooms', FULL_ROOM, 'messages'), { userId: STRANGER, text: 'hi' }));
+	});
+	it('members can read the chat', async () => {
+		await assertSucceeds(getDocs(collection(dbFor(PARTNER), 'rooms', FULL_ROOM, 'messages')));
+	});
+});
+
+describe('reactions on messages', () => {
+	const msg = (uid) => doc(dbFor(uid), 'rooms', FULL_ROOM, 'messages', 'm1');
+	it('a member can add and remove their own reaction', async () => {
+		await assertSucceeds(updateDoc(msg(PARTNER), new FieldPath('reactions', PARTNER), arrayUnion('❤️')));
+		await assertSucceeds(updateDoc(msg(PARTNER), new FieldPath('reactions', PARTNER), arrayUnion('🔥')));
+		await assertSucceeds(updateDoc(msg(PARTNER), new FieldPath('reactions', PARTNER), arrayRemove('❤️')));
+		await assertSucceeds(updateDoc(msg(HOST), new FieldPath('reactions', HOST), arrayUnion('😂')));
+	});
+	it("a member cannot change the other reader's reaction", async () => {
+		await assertSucceeds(updateDoc(msg(HOST), new FieldPath('reactions', HOST), arrayUnion('😂')));
+		await assertFails(updateDoc(msg(PARTNER), new FieldPath('reactions', HOST), arrayRemove('😂')));
+		await assertFails(updateDoc(msg(PARTNER), new FieldPath('reactions', HOST), arrayUnion('🔥')));
+		await assertFails(updateDoc(msg(PARTNER), { reactions: { [PARTNER]: ['❤️'] } })); // wipes host's too
+	});
+	it('a member cannot change the message text or userId', async () => {
+		await assertFails(updateDoc(msg(PARTNER), { text: 'edited' }));
+		await assertFails(updateDoc(msg(HOST), { userId: PARTNER }));
+		await assertFails(updateDoc(msg(PARTNER), { text: 'edited', [`reactions.${PARTNER}`]: ['❤️'] }));
+	});
+	it('a stranger cannot update a message', async () => {
+		await assertFails(updateDoc(msg(STRANGER), new FieldPath('reactions', STRANGER), arrayUnion('❤️')));
+	});
+	it('re-sending with the same clientId cannot overwrite a sent message', async () => {
+		const ref = doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'messages', 'client-123');
+		await assertSucceeds(setDoc(ref, { clientId: 'client-123', userId: PARTNER, text: 'hi' }));
+		await assertFails(setDoc(ref, { clientId: 'client-123', userId: PARTNER, text: 'hi' }));
+	});
+});
+
+describe('typing indicator', () => {
+	it('a reader can set and clear typingAt on their own progress doc only', async () => {
+		const own = doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'progress', PARTNER);
+		await assertSucceeds(setDoc(own, { typingAt: serverTimestamp() }, { merge: true }));
+		await assertSucceeds(setDoc(own, { typingAt: null }, { merge: true }));
+		await assertFails(setDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'progress', HOST), { typingAt: serverTimestamp() }, { merge: true }));
+	});
+});
+
+describe('room-open stamp (server clock estimate)', () => {
+	it('a reader can stamp openedAt on their own progress doc only; a stranger cannot', async () => {
+		await assertSucceeds(setDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM, 'progress', HOST), { openedAt: serverTimestamp() }, { merge: true }));
+		await assertSucceeds(setDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'progress', PARTNER), { openedAt: serverTimestamp() }, { merge: true }));
+		await assertFails(setDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM, 'progress', PARTNER), { openedAt: serverTimestamp() }, { merge: true }));
+		await assertFails(setDoc(doc(dbFor(STRANGER), 'rooms', FULL_ROOM, 'progress', STRANGER), { openedAt: serverTimestamp() }, { merge: true }));
+	});
+});
+
+describe('i. deleting a room', () => {
+	it('the host can delete all subcollection docs and then the room (as deleteRoom does)', async () => {
+		const db = dbFor(HOST);
+		const refs = [doc(db, 'rooms', FULL_ROOM, 'pdfChunks', '0'), doc(db, 'rooms', FULL_ROOM, 'pdfChunks', '1')];
+		for (const sub of ['messages', 'progress', 'music']) {
+			const snap = await assertSucceeds(getDocs(collection(db, 'rooms', FULL_ROOM, sub)));
+			snap.forEach((d) => refs.push(d.ref));
+		}
+		const batch = writeBatch(db);
+		refs.forEach((r) => batch.delete(r));
+		await assertSucceeds(batch.commit());
+		await assertSucceeds(deleteDoc(doc(db, 'rooms', FULL_ROOM)));
+	});
+	it('the partner cannot delete the room or its contents', async () => {
+		const db = dbFor(PARTNER);
+		await assertFails(deleteDoc(doc(db, 'rooms', FULL_ROOM)));
+		await assertFails(deleteDoc(doc(db, 'rooms', FULL_ROOM, 'pdfChunks', '0')));
+		await assertFails(deleteDoc(doc(db, 'rooms', FULL_ROOM, 'messages', 'm1')));
+	});
+	it('once the room doc is gone, its leftovers can no longer be deleted (why the room goes last)', async () => {
+		const db = dbFor(HOST);
+		await assertSucceeds(deleteDoc(doc(db, 'rooms', FULL_ROOM)));
+		await assertFails(deleteDoc(doc(db, 'rooms', FULL_ROOM, 'messages', 'm1')));
+	});
+});
+
+describe('j. users', () => {
+	it('nobody can list users', async () => {
+		await assertFails(getDocs(collection(dbFor(STRANGER), 'users')));
+	});
+	it("nobody can write another user's record", async () => {
+		const db = dbFor(STRANGER);
+		await assertFails(setDoc(doc(db, 'users', HOST), { displayName: 'hacked' }, { merge: true }));
+		await assertFails(updateDoc(doc(db, 'users', HOST), { color: '#000' }));
+	});
+	it('a user can write their own record', async () => {
+		await assertSucceeds(setDoc(doc(dbFor(STRANGER), 'users', STRANGER), { displayName: 'Carol' }, { merge: true }));
+	});
+	it("a signed-in user can get another user's record (chat colours need it)", async () => {
+		await assertSucceeds(getDoc(doc(dbFor(STRANGER), 'users', HOST)));
+	});
+});

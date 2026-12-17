@@ -1,0 +1,108 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function room(roomId) {
+      return get(/databases/$(database)/documents/rooms/$(roomId)).data;
+    }
+    // The room as it will be after the current write/batch commits. Needed for
+    // progress docs written in the same batch that creates or joins the room.
+    function roomAfter(roomId) {
+      return getAfter(/databases/$(database)/documents/rooms/$(roomId)).data;
+    }
+    function isHost(roomId) {
+      return signedIn() && room(roomId).hostId == request.auth.uid;
+    }
+    function isMember(roomId) {
+      return signedIn()
+          && (room(roomId).hostId == request.auth.uid
+              || room(roomId).get('partnerId', null) == request.auth.uid);
+    }
+    function isMemberAfter(roomId) {
+      return signedIn()
+          && (roomAfter(roomId).hostId == request.auth.uid
+              || roomAfter(roomId).get('partnerId', null) == request.auth.uid);
+    }
+
+    // Users: read one record by id, never list. Only the owner writes.
+    match /users/{userId} {
+      allow get: if signedIn();
+      allow create, update: if signedIn() && request.auth.uid == userId;
+    }
+
+    // Rooms: read one room by its code, never list.
+    match /rooms/{roomId} {
+      function changed() {
+        return request.resource.data.diff(resource.data).affectedKeys();
+      }
+      // The host never writes the partner's fields (so the host cannot join
+      // their own room or replace the partner).
+      function hostUpdate() {
+        return resource.data.hostId == request.auth.uid
+            && !changed().hasAny(['hostId', 'partnerId', 'partnerName']);
+      }
+      // After joining, the partner only re-writes their name (on re-join).
+      function partnerUpdate() {
+        return resource.data.get('partnerId', null) == request.auth.uid
+            && changed().hasOnly(['partnerName', 'updatedAt']);
+      }
+      // joinRoom() in src/Db.js writes exactly partnerId, partnerName, updatedAt.
+      function joining() {
+        return resource.data.hostId != request.auth.uid
+            && resource.data.get('partnerId', null) == null
+            && request.resource.data.partnerId == request.auth.uid
+            && changed().hasOnly(['partnerId', 'partnerName', 'updatedAt']);
+      }
+
+      allow get: if signedIn();
+      allow create: if signedIn()
+                    && request.resource.data.hostId == request.auth.uid
+                    && request.resource.data.get('partnerId', null) == null;
+      allow update: if signedIn()
+                    && (hostUpdate() || partnerUpdate() || joining());
+      allow delete: if signedIn()
+                    && resource.data.hostId == request.auth.uid;
+
+      // Book pages: both readers read, only the host writes or deletes.
+      match /pdfChunks/{chunkId} {
+        allow read:  if isMember(roomId);
+        allow write: if isHost(roomId);
+      }
+
+      // Progress: both readers read, each writes only their own.
+      // A user may also get their own progress doc before joining (joinRoom
+      // checks whether it exists). Writes use isMemberAfter because the host's
+      // and partner's first progress docs are written in the same batch that
+      // creates / joins the room.
+      match /progress/{userId} {
+        allow get: if signedIn() && request.auth.uid == userId;
+        allow read: if isMember(roomId);
+        allow create, update: if isMemberAfter(roomId) && request.auth.uid == userId;
+        allow delete: if isHost(roomId);
+      }
+
+      // Chat: both readers read and post as themselves. Host clears on End Room.
+      match /messages/{messageId} {
+        allow read: if isMember(roomId);
+        allow create: if isMember(roomId)
+                      && request.resource.data.userId == request.auth.uid;
+        // Reactions: reactions.<uid> = [emoji, ...]; each reader changes only their own.
+        allow update: if isMember(roomId)
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['reactions'])
+          && request.resource.data.reactions
+               .diff(resource.data.get('reactions', {})).affectedKeys()
+               .hasOnly([request.auth.uid]);
+        allow delete: if isHost(roomId);
+      }
+
+      // Music: either reader controls playback.
+      match /music/{docId} {
+        allow read, write: if isMember(roomId);
+      }
+    }
+  }
+}

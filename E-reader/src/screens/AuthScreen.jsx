@@ -7,7 +7,7 @@ import {
 } from "firebase/auth";
 import { auth } from "../config";
 import { useAuth } from "../UseAuth";
-import { upsertUser } from "../Db";
+import { saveUserFields } from "../Db";
 
 const COLORS = ["#c2783a","#6b8f71","#7a6fa0","#b5804a","#4f7fa3","#a05a6b"];
 
@@ -88,7 +88,7 @@ function GoogleBtn({ onClick, loading }) {
 }
 
 export default function AuthScreen({ pendingRoomCode }) {
-  const { signInWithGoogle } = useAuth();
+  const { signInWithGoogle, refreshProfile } = useAuth();
   const [mode, setMode]           = useState("signin");
   const [email, setEmail]         = useState("");
   const [password, setPassword]   = useState("");
@@ -116,16 +116,14 @@ export default function AuthScreen({ pendingRoomCode }) {
         const cred = await createUserWithEmailAndPassword(auth, email, password);
         // Update Firebase Auth display name
         await updateProfile(cred.user, { displayName: displayName.trim() });
-        // Create Firestore user document with chosen color
-        await upsertUser({
-          uid: cred.user.uid,
+        // Always write the chosen name and colour. The login listener may
+        // already have created the record with defaults; merge overwrites them.
+        await saveUserFields(cred.user.uid, {
           displayName: displayName.trim(),
-          email: cred.user.email,
-          photoURL: null,
-          color, // user's chosen color — stored so upsertUser skips randomColor
+          color,
         });
-        // Auth state change in useAuth will pick up the new user automatically
-        // No need to do anything else — App.jsx re-renders on auth change
+        // Show the chosen name/colour now, not the defaults the listener loaded
+        await refreshProfile();
       } else {
         await signInWithEmailAndPassword(auth, email, password);
       }

@@ -1,39 +1,71 @@
-// src/firebase/Db.js
+// src/Db.js
 import {
 	doc,
 	getDoc,
+	getDocFromCache,
+	getDocs,
+	deleteDoc,
 	setDoc,
 	updateDoc,
-	addDoc,
 	collection,
 	query,
 	orderBy,
-	limit,
+	limitToLast,
 	onSnapshot,
 	serverTimestamp,
 	writeBatch,
+	runTransaction,
+	deleteField,
+	arrayUnion,
+	arrayRemove,
+	FieldPath,
 } from 'firebase/firestore';
 import { db } from './config';
 
 // ─── PDF Chunked Upload ───────────────────────────────────────────────────────
-const CHUNK_SIZE = 600_000;
+/** Largest PDF a host may upload, in megabytes. */
+export const MAX_PDF_MB = 30;
 
+// Each chunk holds CHUNK_BYTES raw bytes, base64-encoded on its own. 450,000 is
+// a multiple of 3, so every chunk except the last encodes to exactly 600,000
+// characters with no padding. Older rooms used 600,000-character slices of one
+// big base64 string; 600,000 is a multiple of 4, so those chunks also decode
+// one at a time and need no separate code path.
+const CHUNK_BYTES = 450_000;
+const DOWNLOAD_CONCURRENCY = 6;
+
+/** How many chunks a file of this size is split into. */
+export function chunkCountFor(byteLength) {
+	return Math.max(1, Math.ceil(byteLength / CHUNK_BYTES));
+}
+
+function bytesToBase64(bytes) {
+	let binary = '';
+	// String.fromCharCode in slices: spreading 450 KB at once overflows the stack.
+	for (let i = 0; i < bytes.length; i += 0x8000) {
+		binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+	}
+	return btoa(binary);
+}
+
+function base64ToBytes(base64) {
+	const binary = atob(base64);
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+	return bytes;
+}
+
+/** Upload the file as base64 chunks. Returns the number of chunks written. */
 export async function uploadPdfChunked(file, roomId, onProgress) {
-	const base64 = await new Promise((resolve, reject) => {
-		const reader = new FileReader();
-		reader.onload = () => resolve(reader.result.split(',')[1]);
-		reader.onerror = reject;
-		reader.readAsDataURL(file);
-	});
-
-	const totalChunks = Math.ceil(base64.length / CHUNK_SIZE);
+	const bytes = new Uint8Array(await file.arrayBuffer());
+	const totalChunks = chunkCountFor(bytes.length);
 	onProgress?.(0);
 
 	for (let i = 0; i < totalChunks; i++) {
-		const chunk = base64.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+		const slice = bytes.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES);
 		await setDoc(doc(db, 'rooms', roomId, 'pdfChunks', String(i)), {
 			index: i,
-			data: chunk,
+			data: bytesToBase64(slice),
 		});
 		onProgress?.(Math.round(((i + 1) / totalChunks) * 100));
 	}
@@ -41,34 +73,81 @@ export async function uploadPdfChunked(file, roomId, onProgress) {
 	return totalChunks;
 }
 
+/**
+ * Download the chunks, 6 at a time, decoding each to bytes as it arrives.
+ * Returns the whole file as one Uint8Array; the full base64 text is never built.
+ */
 export async function downloadPdfChunked(roomId, totalChunks, onProgress) {
-	const parts = [];
-	for (let i = 0; i < totalChunks; i++) {
-		const snap = await getDoc(doc(db, 'rooms', roomId, 'pdfChunks', String(i)));
-		if (!snap.exists()) throw new Error(`Missing chunk ${i}`);
-		parts.push(snap.data().data);
-		onProgress?.(Math.round(((i + 1) / totalChunks) * 100));
+	const parts = new Array(totalChunks);
+	let nextIndex = 0;
+	let done = 0;
+	onProgress?.(0);
+
+	const worker = async () => {
+		while (nextIndex < totalChunks) {
+			const i = nextIndex++;
+			const snap = await getDoc(doc(db, 'rooms', roomId, 'pdfChunks', String(i)));
+			if (!snap.exists()) throw new Error(`Missing chunk ${i}`);
+			parts[i] = base64ToBytes(snap.data().data);
+			done++;
+			onProgress?.(Math.round((done / totalChunks) * 100));
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, totalChunks) }, worker));
+
+	const size = parts.reduce((n, p) => n + p.length, 0);
+	const bytes = new Uint8Array(size);
+	let offset = 0;
+	for (let i = 0; i < parts.length; i++) {
+		bytes.set(parts[i], offset);
+		offset += parts[i].length;
+		parts[i] = null; // let each piece be freed once copied
 	}
-	return parts.join('');
+	return bytes;
 }
 
 // ─── USERS ────────────────────────────────────────────────────────────────────
 
-export async function upsertUser({ uid, displayName, email, photoURL, color }) {
-	const ref2 = doc(db, 'users', uid);
-	const snap = await getDoc(ref2);
-	if (!snap.exists()) {
-		await setDoc(ref2, {
-			displayName: displayName || 'Reader',
-			email: email || '',
-			photoURL: photoURL || null,
-			color: color || '#c2783a',
-			createdAt: serverTimestamp(),
-			lastSeen: serverTimestamp(),
-		});
-	} else {
-		await updateDoc(ref2, { lastSeen: serverTimestamp() });
-	}
+/**
+ * Create the user record, or fill in only the fields it is missing.
+ * Never overwrites a value that is already stored. Runs in a transaction so it
+ * cannot clobber a concurrent write (e.g. sign-up saving the chosen name/colour).
+ * Any signed-in user can read user records, so only what other readers need
+ * is stored (displayName, color, createdAt). The email, photo URL and
+ * last-seen time are not stored; the UI reads the user's own email from the
+ * Firebase Auth user instead.
+ */
+const REMOVED_USER_FIELDS = ['email', 'photoURL', 'lastSeen'];
+
+export async function upsertUser({ uid, displayName, color }) {
+	const userRef = doc(db, 'users', uid);
+	const defaults = {
+		displayName: displayName || 'Reader',
+		color: color || '#c2783a',
+	};
+	await runTransaction(db, async (tx) => {
+		const snap = await tx.get(userRef);
+		if (!snap.exists()) {
+			tx.set(userRef, { ...defaults, createdAt: serverTimestamp() });
+			return;
+		}
+		const data = snap.data();
+		const missing = {};
+		for (const [key, value] of Object.entries(defaults)) {
+			if (data[key] === undefined || data[key] === '') missing[key] = value;
+		}
+		if (data.createdAt === undefined) missing.createdAt = serverTimestamp();
+		// Records written by older versions stored these; remove them.
+		for (const key of REMOVED_USER_FIELDS) {
+			if (data[key] !== undefined) missing[key] = deleteField();
+		}
+		if (Object.keys(missing).length > 0) tx.update(userRef, missing);
+	});
+}
+
+/** Write the given fields onto the user record, creating it if needed. */
+export async function saveUserFields(uid, fields) {
+	await setDoc(doc(db, 'users', uid), fields, { merge: true });
 }
 
 export async function getUser(uid) {
@@ -76,49 +155,81 @@ export async function getUser(uid) {
 	return snap.exists() ? { uid, ...snap.data() } : null;
 }
 
+// Other users' records, read at most once per session (used for chat names/colours).
+const userCache = new Map();
+export function getUserCached(uid) {
+	if (!userCache.has(uid)) {
+		userCache.set(uid, getUser(uid).catch((err) => {
+			userCache.delete(uid); // allow a later retry
+			throw err;
+		}));
+	}
+	return userCache.get(uid);
+}
+
 export async function updateUser(uid, fields) {
-	await updateDoc(doc(db, 'users', uid), {
-		...fields,
-		lastSeen: serverTimestamp(),
-	});
+	await updateDoc(doc(db, 'users', uid), fields);
 }
 
 // ─── ROOMS ────────────────────────────────────────────────────────────────────
 
-export async function createRoom({
-	roomId,
-	hostId,
-	hostName,
-	bookTitle,
-	totalChunks,
-}) {
-	const batch = writeBatch(db);
+function roomError(code, message, extra = {}) {
+	return Object.assign(new Error(message), { code, ...extra });
+}
 
-	batch.set(doc(db, 'rooms', roomId), {
-		hostId,
-		hostName,
-		partnerId: null, // ← will be filled when partner joins
-		partnerName: null,
-		bookTitle,
-		totalChunks,
-		createdAt: serverTimestamp(),
-		updatedAt: serverTimestamp(),
+/**
+ * Create the room doc (plus the host's progress doc). Call this BEFORE writing
+ * any pdfChunks: the security rules only let the room's host write chunks.
+ * totalChunks starts at 0 and is set by setRoomBookUploaded() once the upload
+ * finishes, so a partner cannot open a half-uploaded book.
+ * Throws code 'room/code-taken' if the room exists. Firestore may also reject
+ * with 'permission-denied' when the code belongs to someone else's room.
+ */
+export async function createRoom({ roomId, hostId, hostName, bookTitle }) {
+	const roomRef = doc(db, 'rooms', roomId);
+	await runTransaction(db, async (tx) => {
+		const existing = await tx.get(roomRef);
+		if (existing.exists()) throw roomError('room/code-taken', `Room code ${roomId} is taken`);
+		tx.set(roomRef, {
+			hostId,
+			hostName,
+			partnerId: null, // ← will be filled when partner joins
+			partnerName: null,
+			bookTitle,
+			totalChunks: 0,
+			createdAt: serverTimestamp(),
+			updatedAt: serverTimestamp(),
+		});
+		tx.set(doc(db, 'rooms', roomId, 'progress', hostId), {
+			currentPage: 0,
+			updatedAt: serverTimestamp(),
+		});
 	});
-
-	batch.set(doc(db, 'rooms', roomId, 'progress', hostId), {
-		currentPage: 0,
-		updatedAt: serverTimestamp(),
-	});
-
-	await batch.commit();
 	return roomId;
 }
 
+/** Host: record that the book upload finished. */
+export async function setRoomBookUploaded(roomId, totalChunks) {
+	await updateDoc(doc(db, 'rooms', roomId), { totalChunks, updatedAt: serverTimestamp() });
+}
+
+/**
+ * Join a room as its partner.
+ * Throws code 'room/not-found'; 'room/is-host' (with .room) when the user is
+ * the room's host; 'room/uploading' while the host's upload is unfinished. When the room already has a different partner, Firestore
+ * rejects the update with 'permission-denied'.
+ */
 export async function joinRoom({ roomId, userId, userName }) {
 	const roomRef = doc(db, 'rooms', roomId);
 	const snap = await getDoc(roomRef);
-	if (!snap.exists()) throw new Error('Room not found');
+	if (!snap.exists()) throw roomError('room/not-found', 'Room not found');
 	const data = snap.data();
+	if (data.hostId === userId) {
+		throw roomError('room/is-host', 'You are the host of this room', { room: { roomId, ...data } });
+	}
+	if (!data.totalChunks) {
+		throw roomError('room/uploading', 'The book is still uploading');
+	}
 
 	const batch = writeBatch(db);
 	// ✅ Write both partnerId AND partnerName so the host can subscribe to partner's progress
@@ -138,48 +249,144 @@ export async function joinRoom({ roomId, userId, userName }) {
 	return data;
 }
 
+/**
+ * Update the caller's own name on the room ('hostName' for the host,
+ * 'partnerName' for the partner). The rules allow each reader only their own.
+ */
+export async function updateMyRoomName(roomId, field, name) {
+	await updateDoc(doc(db, 'rooms', roomId), { [field]: name, updatedAt: serverTimestamp() });
+}
+
 export async function getRoom(roomId) {
 	const snap = await getDoc(doc(db, 'rooms', roomId));
 	return snap.exists() ? { roomId, ...snap.data() } : null;
 }
 
-/** Subscribe to a room doc — fires whenever partner joins or room metadata changes */
+/**
+ * Subscribe to a room doc — fires whenever partner joins or room metadata changes.
+ * Calls onChange(null) when the room does not exist (e.g. the host ended it).
+ */
 export function subscribeToRoom(roomId, onChange) {
 	return onSnapshot(doc(db, 'rooms', roomId), (snap) => {
-		if (snap.exists()) onChange({ roomId, ...snap.data() });
+		onChange(snap.exists() ? { roomId, ...snap.data() } : null);
 	});
 }
 
-/** Delete a room and all its subcollection docs (host only) */
-export async function deleteRoom(roomId) {
-	const chunksSnap = await getDoc(doc(db, 'rooms', roomId));
-	const totalChunks = chunksSnap.exists()
-		? chunksSnap.data().totalChunks || 0
-		: 0;
+const DELETE_BATCH_SIZE = 450;
 
-	const batch = writeBatch(db);
-	for (let i = 0; i < totalChunks; i++) {
-		batch.delete(doc(db, 'rooms', roomId, 'pdfChunks', String(i)));
+async function deleteInBatches(refs) {
+	for (let i = 0; i < refs.length; i += DELETE_BATCH_SIZE) {
+		const batch = writeBatch(db);
+		refs.slice(i, i + DELETE_BATCH_SIZE).forEach((r) => batch.delete(r));
+		await batch.commit();
 	}
-	batch.delete(doc(db, 'rooms', roomId));
-	await batch.commit();
+}
+
+/**
+ * Delete a room and everything under it (host only).
+ * Subcollection docs go first, in batches of at most 450 deletes; the room doc
+ * is deleted LAST, because the security rules check the room doc to allow the
+ * subcollection deletes.
+ * chunkCount: how many chunk ids to delete when the room's totalChunks is not
+ * set yet (a failed upload), so partly uploaded chunks are removed too.
+ */
+export async function deleteRoom(roomId, { chunkCount = 0 } = {}) {
+	const roomRef = doc(db, 'rooms', roomId);
+	const roomSnap = await getDoc(roomRef);
+	if (!roomSnap.exists()) return;
+
+	// Book chunks have known ids 0..n-1. Deleting by id avoids downloading the
+	// whole book just to list it. Deleting an id that was never written is fine.
+	const totalChunks = Math.max(roomSnap.data().totalChunks || 0, chunkCount);
+	const refs = [];
+	for (let i = 0; i < totalChunks; i++) {
+		refs.push(doc(db, 'rooms', roomId, 'pdfChunks', String(i)));
+	}
+	for (const sub of ['messages', 'progress', 'music']) {
+		const snap = await getDocs(collection(db, 'rooms', roomId, sub));
+		snap.forEach((d) => refs.push(d.ref));
+	}
+
+	await deleteInBatches(refs);
+
+	// The partner may have sent messages while we were deleting: catch them
+	// right before the room doc goes (after that, nobody may delete them).
+	const lateMessages = await getDocs(collection(db, 'rooms', roomId, 'messages'));
+	await deleteInBatches(lateMessages.docs.map((d) => d.ref));
+
+	await deleteDoc(roomRef);
+}
+
+// ─── SERVER CLOCK ─────────────────────────────────────────────────────────────
+// This device's clock can be wrong by minutes. Each confirmed serverTimestamp
+// write of my own gives one sample: the server time S was stamped somewhere
+// between sending (t0) and the server's acknowledgement (t1), so
+// offset = S - (t0 + t1) / 2, accurate to within (t1 - t0) / 2. The sample with
+// the shortest round trip is kept.
+
+const MAX_CLOCK_RTT_MS = 10_000; // slower round trips are too imprecise to use
+let clockSample = null; // { offset, rtt }
+
+function noteServerTime(serverMs, sentAt, ackAt) {
+	const rtt = ackAt - sentAt;
+	if (!Number.isFinite(serverMs) || rtt < 0 || rtt > MAX_CLOCK_RTT_MS) return;
+	if (!clockSample || rtt <= clockSample.rtt) {
+		clockSample = { offset: serverMs - (sentAt + ackAt) / 2, rtt };
+	}
+}
+
+/** True once at least one confirmed write has given a clock estimate. */
+export const hasServerClock = () => clockSample !== null;
+
+/** The server's current time in ms, by this device's corrected clock. */
+export const serverNow = () => Date.now() + (clockSample?.offset ?? 0);
+
+/** setDoc(merge) with field = serverTimestamp(), then take a clock sample from it. */
+async function writeStamped(ref, data, field) {
+	const sentAt = Date.now();
+	await setDoc(ref, { ...data, [field]: serverTimestamp() }, { merge: true });
+	const ackAt = Date.now(); // resolves when the server has acknowledged the write
+	try {
+		const snap = await getDocFromCache(ref); // has the server's value after the ack
+		noteServerTime(snap.data()?.[field]?.toMillis?.(), sentAt, ackAt);
+	} catch {
+		// Not in the cache (persistence off): no sample this time; later writes add one.
+	}
 }
 
 // ─── PROGRESS ─────────────────────────────────────────────────────────────────
 
 export async function saveProgress({ roomId, userId, currentPage }) {
+	await writeStamped(doc(db, 'rooms', roomId, 'progress', userId), { currentPage }, 'updatedAt');
+}
+
+/**
+ * Written once each time a reader opens a room: openedAt on their own progress
+ * doc. Its main purpose is the server clock sample above.
+ */
+export async function markRoomOpened({ roomId, userId }) {
+	await writeStamped(doc(db, 'rooms', roomId, 'progress', userId), {}, 'openedAt');
+}
+
+/** Mark me as typing (typingAt = now) or not typing (null) on my progress doc. */
+export async function setTyping({ roomId, userId, typing }) {
 	await setDoc(
 		doc(db, 'rooms', roomId, 'progress', userId),
-		{ currentPage, updatedAt: serverTimestamp() },
+		{ typingAt: typing ? serverTimestamp() : null },
 		{ merge: true },
 	);
 }
 
+/**
+ * onPartnerTyping(typingAtMillis | null, isFirstSnapshot) is called for every
+ * snapshot of the partner's progress doc.
+ */
 export function subscribeToProgress({
 	roomId,
 	myUserId,
 	partnerUserId,
 	onChange,
+	onPartnerTyping,
 }) {
 	let myPage = 0;
 	let partnerPage = 0;
@@ -193,9 +400,13 @@ export function subscribeToProgress({
 	let unsubPartner = () => {};
 	if (partnerUserId) {
 		const partnerRef = doc(db, 'rooms', roomId, 'progress', partnerUserId);
+		let firstPartnerSnap = true;
 		unsubPartner = onSnapshot(partnerRef, (snap) => {
 			if (snap.exists()) partnerPage = snap.data().currentPage ?? 0;
 			onChange({ myPage, partnerPage });
+			const typingAt = snap.exists() ? snap.data().typingAt?.toMillis?.() ?? null : null;
+			onPartnerTyping?.(typingAt, firstPartnerSnap);
+			firstPartnerSnap = false;
 		});
 	}
 
@@ -207,8 +418,28 @@ export function subscribeToProgress({
 
 // ─── MESSAGES ─────────────────────────────────────────────────────────────────
 
+/**
+ * A random version-4 style id for a message. crypto.randomUUID only exists in
+ * secure contexts (HTTPS, localhost) and newer browsers, so on plain http (a
+ * phone on the local network) or an older browser build one from
+ * crypto.getRandomValues, which is available everywhere.
+ */
+export function newClientId() {
+	if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+	const b = crypto.getRandomValues(new Uint8Array(16));
+	b[6] = (b[6] & 0x0f) | 0x40; // version 4
+	b[8] = (b[8] & 0x3f) | 0x80; // variant 10xx
+	const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+	return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/**
+ * clientId (newClientId()) is also the document id, so retrying a send
+ * with the same clientId can never create a second copy of the message.
+ */
 export async function sendMessage({
 	roomId,
+	clientId,
 	userId,
 	name,
 	color,
@@ -216,7 +447,8 @@ export async function sendMessage({
 	page,
 	replyTo,
 }) {
-	await addDoc(collection(db, 'rooms', roomId, 'messages'), {
+	await setDoc(doc(db, 'rooms', roomId, 'messages', clientId), {
+		clientId,
 		userId,
 		name,
 		color,
@@ -236,20 +468,43 @@ export async function sendMessage({
 	});
 }
 
-// ─── MUSIC SYNC ───────────────────────────────────────────────────────────────
-
-/** Host writes current playback state; partner subscribes to follow along */
-export async function saveMusicState(roomId, state) {
-	await setDoc(
-		doc(db, 'rooms', roomId, 'music', 'state'),
-		{ ...state, updatedAt: serverTimestamp() },
-		{ merge: true },
+/** Add or remove one of my reactions on a message (reactions.<my uid>). */
+export async function setMyReaction({ roomId, messageId, userId, emoji, on }) {
+	await updateDoc(
+		doc(db, 'rooms', roomId, 'messages', messageId),
+		new FieldPath('reactions', userId),
+		on ? arrayUnion(emoji) : arrayRemove(emoji),
 	);
 }
 
+// ─── MUSIC SYNC ───────────────────────────────────────────────────────────────
+
+/**
+ * Either reader writes the shared playback state after pressing a control
+ * (see src/Usespotify.js for the fields). The whole doc is replaced, so fields
+ * from older builds (position, sentAt, duration) disappear on the next write.
+ */
+export async function saveMusicState(roomId, state) {
+	await setDoc(doc(db, 'rooms', roomId, 'music', 'state'), {
+		...state,
+		updatedAt: serverTimestamp(),
+	});
+}
+
+/**
+ * onChange(data, isFirst) with data.updatedAtMs (server time in ms). isFirst is
+ * true for the doc that already existed when subscribing (the first snapshot),
+ * false for changes that arrive live. Local echoes of this client's own pending
+ * writes are skipped; the confirmed copy follows.
+ */
 export function subscribeMusicState(roomId, onChange) {
+	let first = true;
 	return onSnapshot(doc(db, 'rooms', roomId, 'music', 'state'), (snap) => {
-		if (snap.exists()) onChange(snap.data());
+		const isFirst = first;
+		first = false;
+		if (!snap.exists() || snap.metadata.hasPendingWrites) return;
+		const data = snap.data();
+		onChange({ ...data, updatedAtMs: data.updatedAt?.toMillis?.() ?? null }, isFirst);
 	});
 }
 
@@ -257,7 +512,7 @@ export function subscribeToMessages({ roomId, onChange }) {
 	const q = query(
 		collection(db, 'rooms', roomId, 'messages'),
 		orderBy('ts', 'asc'),
-		limit(100),
+		limitToLast(100), // newest 100, still in ascending order
 	);
 	return onSnapshot(q, (snapshot) => {
 		const msgs = snapshot.docs.map((d) => ({

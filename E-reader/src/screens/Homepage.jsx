@@ -1,9 +1,26 @@
 // src/screens/Homepage.jsx
-import { useState, useRef, useEffect } from "react";
-import { useApp } from "../App";
-import { createRoom, joinRoom, getRoom, uploadPdfChunked } from "../Db";
+import { useState, useRef, useSyncExternalStore } from "react";
+import { useApp } from "../AppContext";
+import { createRoom, joinRoom, getRoom, uploadPdfChunked, setRoomBookUploaded, deleteRoom, chunkCountFor, MAX_PDF_MB } from "../Db";
 
-const randomId    = () => Math.random().toString(36).slice(2, 8).toUpperCase();
+const CODE_LENGTH   = 6;
+const CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+// Always exactly CODE_LENGTH characters.
+const randomId    = () => Array.from(crypto.getRandomValues(new Uint8Array(CODE_LENGTH)))
+  .map(b => CODE_ALPHABET[b % CODE_ALPHABET.length]).join("");
+const MAX_CODE_ATTEMPTS = 5;
+
+// Browser online/offline state, for the upload screen only.
+const subscribeOnline = (onChange) => {
+  window.addEventListener("online", onChange);
+  window.addEventListener("offline", onChange);
+  return () => {
+    window.removeEventListener("online", onChange);
+    window.removeEventListener("offline", onChange);
+  };
+};
+const subscribeNothing = () => () => {};
+const getOnline = () => navigator.onLine;
 const randomColor = () => ["#c2783a","#6b8f71","#7a6fa0","#b5804a","#4f7fa3","#a05a6b"][Math.floor(Math.random()*6)];
 
 // ─── Shared UI ────────────────────────────────────────────────────────────────
@@ -167,7 +184,7 @@ function WelcomeStep({ onStartReading, onJoinRoom, pendingRoomCode, user, profil
 }
 
 // ─── Join by code screen ──────────────────────────────────────────────────────
-function JoinStep({ prefillCode, onJoin, onBack, loading, error }) {
+function JoinStep({ prefillCode, onJoin, onBack, loading, error, errorAction }) {
   const [code, setCode] = useState(prefillCode || "");
 
   return (
@@ -189,19 +206,24 @@ function JoinStep({ prefillCode, onJoin, onBack, loading, error }) {
           onChange={e => setCode(e.target.value.toUpperCase().slice(0, 6))}
           placeholder="e.g. AB12CD"
           autoFocus
-          onKeyDown={e => e.key === "Enter" && code.length === 6 && onJoin(code)}
+          onKeyDown={e => e.key === "Enter" && code.length === CODE_LENGTH && !loading && onJoin(code)}
           style={{ letterSpacing: "0.2em", fontSize: "1.3rem", fontWeight: 700, textAlign: "center" }}
         />
 
         {error && (
-          <div style={{ marginTop: "0.75rem", background: "#fdf0ee", border: "1px solid #e8a090", borderRadius: 8, padding: "0.6rem 0.9rem", color: "#c0392b", fontSize: "0.82rem" }}>
-            ⚠️ {error}
+          <div role="alert" style={{ marginTop: "0.75rem", background: "#fdf0ee", border: "1px solid #e8a090", borderRadius: 8, padding: "0.6rem 0.9rem", color: "#c0392b", fontSize: "0.82rem", display: "flex", alignItems: "center", gap: "0.5rem" }}>
+            <span style={{ flex: 1 }}>⚠️ {error}</span>
+            {errorAction && (
+              <button onClick={errorAction.onClick} style={{ color: "var(--amber)", fontWeight: 700, fontSize: "0.82rem", whiteSpace: "nowrap", cursor: "pointer" }}>
+                {errorAction.label}
+              </button>
+            )}
           </div>
         )}
 
         <PrimaryButton
           onClick={() => onJoin(code)}
-          disabled={code.length < 4}
+          disabled={code.length !== CODE_LENGTH}
           loading={loading}
           style={{ marginTop: "1.25rem" }}
         >
@@ -213,9 +235,9 @@ function JoinStep({ prefillCode, onJoin, onBack, loading, error }) {
 }
 
 // ─── Upload screen ────────────────────────────────────────────────────────────
-function UploadStep({ onNext, onBack }) {
+function UploadStep({ onNext, onBack, initialBook, uploadError, onRetry }) {
   const [dragging, setDragging] = useState(false);
-  const [book, setBook]         = useState(null); // { title, file }
+  const [book, setBook]         = useState(initialBook || null); // { title, file }
   const [error, setError]       = useState("");
   const fileRef                 = useRef();
 
@@ -223,6 +245,10 @@ function UploadStep({ onNext, onBack }) {
     if (!file) return;
     if (!file.name.toLowerCase().endsWith(".pdf")) {
       setError("Please upload a PDF file."); return;
+    }
+    // Checked before the file is read into memory.
+    if (file.size > MAX_PDF_MB * 1024 * 1024) {
+      setError(`This PDF is larger than ${MAX_PDF_MB} MB. Choose a smaller file.`); return;
     }
     setError("");
     const title = file.name.replace(/\.pdf$/i, "");
@@ -241,7 +267,7 @@ function UploadStep({ onNext, onBack }) {
         <Label>Step 1 of 2</Label>
         <h2 style={{ fontFamily: "'Lora', serif", fontSize: "1.65rem", fontWeight: 700, color: "var(--ink)", marginBottom: "0.5rem" }}>Upload your book</h2>
         <p style={{ fontFamily: "'Crimson Pro', serif", color: "var(--ink-faint)", fontSize: "1rem", marginBottom: "1.75rem", fontStyle: "italic" }}>
-          Upload any PDF — renders exactly as-is. No size limit.
+          Upload any PDF up to {MAX_PDF_MB} MB — renders exactly as-is.
         </p>
 
         <div
@@ -271,14 +297,25 @@ function UploadStep({ onNext, onBack }) {
             <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "0.5rem" }}>
               <div style={{ fontSize: "2rem", opacity: 0.5 }}>📁</div>
               <p style={{ fontWeight: 600, color: "var(--ink-soft)", fontSize: "0.95rem" }}>Drop your PDF here</p>
-              <p style={{ color: "var(--ink-faint)", fontSize: "0.8rem" }}>or click to browse · any size</p>
+              <p style={{ color: "var(--ink-faint)", fontSize: "0.8rem" }}>or click to browse · up to {MAX_PDF_MB} MB</p>
             </div>
           )}
         </div>
 
         {error && (
-          <div style={{ background: "#fdf0ee", border: "1px solid #e8a090", borderRadius: 8, padding: "0.6rem 0.9rem", color: "#c0392b", fontSize: "0.82rem", marginBottom: "1rem" }}>
+          <div role="alert" style={{ background: "#fdf0ee", border: "1px solid #e8a090", borderRadius: 8, padding: "0.6rem 0.9rem", color: "#c0392b", fontSize: "0.82rem", marginBottom: "1rem" }}>
             ⚠️ {error}
+          </div>
+        )}
+
+        {uploadError && !error && (
+          <div role="alert" style={{ background: "#fdf0ee", border: "1px solid #e8a090", borderRadius: 8, padding: "0.6rem 0.9rem", color: "#c0392b", fontSize: "0.82rem", marginBottom: "1rem", display: "flex", alignItems: "center", gap: "0.5rem" }}>
+            <span style={{ flex: 1 }}>⚠️ {uploadError}</span>
+            {book && (
+              <button onClick={() => onRetry(book)} style={{ color: "var(--amber)", fontWeight: 700, fontSize: "0.82rem", whiteSpace: "nowrap", cursor: "pointer" }}>
+                Try again
+              </button>
+            )}
           </div>
         )}
 
@@ -291,7 +328,7 @@ function UploadStep({ onNext, onBack }) {
 }
 
 // ─── Share room code screen ───────────────────────────────────────────────────
-function ShareStep({ roomId, onEnterReader, onBack }) {
+function ShareStep({ roomId, onEnterReader, onBack, backBusy, backError }) {
   const [copied, setCopied] = useState(false);
   const shareUrl = `${window.location.origin}${window.location.pathname}?room=${roomId}`;
 
@@ -312,10 +349,16 @@ function ShareStep({ roomId, onEnterReader, onBack }) {
   return (
     <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: "2rem", background: "var(--paper)" }}>
       <Card className="pop-in" style={{ width: "100%", maxWidth: 420, padding: "2.5rem" }}>
-        <button onClick={onBack} style={{ color: "var(--ink-faint)", fontSize: "0.82rem", marginBottom: "1.75rem", display: "flex", alignItems: "center", gap: "0.3rem" }}
+        <button onClick={onBack} disabled={backBusy} style={{ color: "var(--ink-faint)", fontSize: "0.82rem", marginBottom: "1.75rem", display: "flex", alignItems: "center", gap: "0.3rem", cursor: backBusy ? "wait" : "pointer" }}
           onMouseOver={e => e.currentTarget.style.color = "var(--amber)"}
           onMouseOut={e => e.currentTarget.style.color = "var(--ink-faint)"}
-        >← Back</button>
+        >{backBusy ? "Removing room…" : "← Back"}</button>
+
+        {backError && (
+          <div role="alert" style={{ background: "#fdf0ee", border: "1px solid #e8a090", borderRadius: 8, padding: "0.6rem 0.9rem", color: "#c0392b", fontSize: "0.82rem", marginBottom: "1rem" }}>
+            ⚠️ {backError}
+          </div>
+        )}
 
         <StepDots current={2} />
         <Label>Step 2 of 2</Label>
@@ -374,40 +417,94 @@ export default function HomePage({ pendingRoomCode }) {
   const [loading,    setLoading]    = useState(false);
   const [uploadPct,  setUploadPct]  = useState(0);
   const [joinError,  setJoinError]  = useState("");
+  const [joinErrorAction, setJoinErrorAction] = useState(null);
+  const [uploadError, setUploadError] = useState("");
+  const [shareBackBusy, setShareBackBusy] = useState(false);
+  const [shareBackError, setShareBackError] = useState("");
+
+  // Listen to online/offline only while an upload runs. When the upload ends
+  // (or this screen unmounts) React swaps in the no-op subscription, which
+  // removes the listeners. Firestore keeps queued writes, so the upload
+  // simply resumes once the connection is back.
+  const uploading = loading && step === "upload";
+  const isOnline = useSyncExternalStore(uploading ? subscribeOnline : subscribeNothing, getOnline);
 
   // ── Upload PDF as chunks into Firestore, then create room ──
   const handleBookUploaded = async (uploadedBook) => {
     setBook(uploadedBook);
     setLoading(true);
     setUploadPct(0);
+    setUploadError("");
+    let newRoomId = null;
     try {
-      const newRoomId = randomId();
+      // 1. Create the room doc first: the rules only let the room's host write
+      //    pdfChunks. If the code is taken, try a fresh one (up to 5 times).
+      for (let attempt = 1; !newRoomId; attempt++) {
+        const candidate = randomId();
+        try {
+          await createRoom({
+            roomId:    candidate,
+            hostId:    user.uid,
+            hostName:  profile?.displayName || user.displayName || "Reader",
+            bookTitle: uploadedBook.title,
+          });
+          newRoomId = candidate;
+        } catch (err) {
+          const taken = err.code === "room/code-taken" || err.code === "permission-denied";
+          if (!taken || attempt >= MAX_CODE_ATTEMPTS) throw err;
+        }
+      }
 
-      // 1. Split PDF into ~600KB base64 chunks → write each as a Firestore doc
+      // 2. Split the PDF into base64 chunks → write each as a Firestore doc
       const totalChunks = await uploadPdfChunked(
         uploadedBook.file,
         newRoomId,
         setUploadPct
       );
 
-      // 2. Create room doc — just stores metadata + chunk count, no PDF data
-      await createRoom({
-        roomId:       newRoomId,
-        hostId:       user.uid,
-        hostName:     profile?.displayName || user.displayName || "Reader",
-        bookTitle:    uploadedBook.title,
-        totalChunks,
-      });
+      // 3. Mark the book as ready (partners can open it from now on)
+      await setRoomBookUploaded(newRoomId, totalChunks);
 
       setBook(b => ({ ...b, totalChunks, roomId: newRoomId }));
       setRoomId(newRoomId);
       setStep("share");
     } catch (err) {
-      console.error("Failed to create room:", err);
-      alert(`Failed to create room: ${err.message}`);
+      console.error("Upload failed:", err);
+      // Remove the half-created room and any chunks already written.
+      if (newRoomId) {
+        try {
+          await deleteRoom(newRoomId, { chunkCount: chunkCountFor(uploadedBook.file.size) });
+        } catch (cleanupErr) {
+          console.error("Could not clean up the failed room:", cleanupErr);
+        }
+      }
+      setUploadError("The upload didn't finish. Check your connection and try again.");
     } finally {
       setLoading(false);
       setUploadPct(0);
+    }
+  };
+
+  // ── "Back" on the share screen ──
+  // Before a partner joins: delete the room so a new upload doesn't leave it
+  // behind. After a partner joined: keep it and open it instead.
+  const handleShareBack = async () => {
+    setShareBackBusy(true);
+    setShareBackError("");
+    try {
+      const room = await getRoom(roomId);
+      if (room?.partnerId) {
+        openOwnRoom(room);
+        return;
+      }
+      if (room) await deleteRoom(roomId);
+      setRoomId(null);
+      setStep("upload");
+    } catch (err) {
+      console.error("Could not leave the share screen:", err);
+      setShareBackError("Couldn't remove this room. Check your connection and try again.");
+    } finally {
+      setShareBackBusy(false);
     }
   };
 
@@ -424,22 +521,44 @@ export default function HomePage({ pendingRoomCode }) {
   };
 
   // ── Join a room by code ──
+  // ── Open a room you host (e.g. you entered your own code) ──
+  const openOwnRoom = (room) => {
+    navigate("reader", {
+      session: {
+        roomId: room.roomId,
+        hostId: user.uid,
+        partner: room.partnerId
+          ? { name: room.partnerName || "Partner", color: randomColor(), userId: room.partnerId }
+          : { name: "Waiting…", color: randomColor(), userId: "pending" },
+        book: { title: room.bookTitle, totalChunks: room.totalChunks },
+      },
+    });
+  };
+
+  const showJoinError = (message, action = null) => {
+    setJoinError(message);
+    setJoinErrorAction(action);
+    setStep("join"); // the Welcome step has no error area
+    setLoading(false);
+  };
+
+  // ── Join a room by code ──
   const handleJoinRoom = async (code) => {
     if (!code) return;
+    code = code.trim().toUpperCase();
+    if (code.length !== CODE_LENGTH) {
+      showJoinError(`Room codes are ${CODE_LENGTH} characters long.`);
+      return;
+    }
     setLoading(true);
     setJoinError("");
+    setJoinErrorAction(null);
     try {
       const roomData = await joinRoom({
         roomId:   code,
         userId:   user.uid,
         userName: profile?.displayName || user.displayName || "Reader",
       });
-
-      if (!roomData.totalChunks) {
-        setJoinError("This room has no book loaded yet.");
-        setLoading(false);
-        return;
-      }
 
       navigate("reader", {
         session: {
@@ -458,8 +577,17 @@ export default function HomePage({ pendingRoomCode }) {
       });
     } catch (err) {
       console.error("Join failed:", err);
-      setJoinError("Room not found. Please check the code and try again.");
-      setLoading(false);
+      if (err.code === "room/not-found") {
+        showJoinError(`No room found with code ${code}. Check the code and try again.`);
+      } else if (err.code === "room/is-host") {
+        showJoinError("You're the host of this room.", { label: "Open it →", onClick: () => openOwnRoom(err.room) });
+      } else if (err.code === "room/uploading") {
+        showJoinError("This book is still uploading. Try again in a moment.");
+      } else if (err.code === "permission-denied") {
+        showJoinError("This room already has two readers.");
+      } else {
+        showJoinError("Couldn't join the room. Check your connection and try again.");
+      }
     }
   };
 
@@ -474,6 +602,11 @@ export default function HomePage({ pendingRoomCode }) {
           <div style={{ height: "100%", width: `${uploadPct}%`, background: "linear-gradient(90deg, var(--amber), var(--amber-glow))", borderRadius: 8, transition: "width 0.3s ease" }} />
         </div>
         <p style={{ color: "var(--amber)", fontSize: "0.85rem", fontWeight: 700 }}>{uploadPct}%</p>
+        {!isOnline && (
+          <div role="status" style={{ marginTop: "1rem", background: "#fdf0ee", border: "1px solid #e8a090", borderRadius: 8, padding: "0.6rem 0.9rem", color: "#c0392b", fontSize: "0.82rem" }}>
+            ⚠️ Connection lost. The upload will continue when you're back online.
+          </div>
+        )}
       </div>
     </div>
   );
@@ -501,13 +634,17 @@ export default function HomePage({ pendingRoomCode }) {
       onBack={() => setStep("welcome")}
       loading={loading}
       error={joinError}
+      errorAction={joinErrorAction}
     />
   );
 
   if (step === "upload") return (
     <UploadStep
       onNext={handleBookUploaded}
-      onBack={() => setStep("welcome")}
+      onBack={() => { setUploadError(""); setStep("welcome"); }}
+      initialBook={uploadError ? book : null}
+      uploadError={uploadError}
+      onRetry={handleBookUploaded}
     />
   );
 
@@ -515,7 +652,9 @@ export default function HomePage({ pendingRoomCode }) {
     <ShareStep
       roomId={roomId}
       onEnterReader={handleEnterReader}
-      onBack={() => setStep("upload")}
+      onBack={handleShareBack}
+      backBusy={shareBackBusy}
+      backError={shareBackError}
     />
   );
 

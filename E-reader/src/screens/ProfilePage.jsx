@@ -1,6 +1,6 @@
 // src/screens/ProfilePage.jsx
 import { useState } from "react";
-import { useApp } from "../App";
+import { useApp } from "../AppContext";
 import { useAuth } from "../UseAuth";
 
 const COLORS = ["#c2783a","#6b8f71","#7a6fa0","#b5804a","#4f7fa3","#a05a6b","#c2785a","#4a8fa0"];
@@ -33,7 +33,7 @@ function Field({ label, value, onChange, placeholder, type = "text", disabled })
 
 export default function ProfilePage() {
   const { navigate, profile, user } = useApp();
-  const { updateUserProfile, signOut } = useAuth();
+  const { updateProfile, signOut } = useAuth();
 
   const [displayName, setDisplayName] = useState(profile?.displayName || user?.displayName || "");
   const [color,       setColor]       = useState(profile?.color || "#c2783a");
@@ -45,7 +45,7 @@ export default function ProfilePage() {
     if (!displayName.trim()) return setError("Name cannot be empty.");
     setError(""); setSaving(true);
     try {
-      await updateUserProfile({ displayName: displayName.trim(), color });
+      await updateProfile({ displayName: displayName.trim(), color });
       setSaved(true);
       setTimeout(() => setSaved(false), 2500);
     } catch (err) {
