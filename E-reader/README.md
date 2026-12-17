@@ -3,7 +3,8 @@
 Read a PDF together with one other person, live. The host uploads a book and
 shares a 6-character room code; the partner joins with it. Both readers see each
 other's page, chat (with replies, reactions and a typing indicator), and can
-listen to the same Spotify music while they read.
+listen to the same Spotify music (a shared queue, the Jam) and background
+ambience while they read.
 
 Built with React 19 and Vite 7, Firebase (Authentication and Cloud Firestore),
 pdf.js for rendering, and the Spotify Web API and Web Playback SDK.
@@ -71,8 +72,8 @@ Data model, for reference:
 | `rooms/{code}` | host and partner ids and names, book title, chunk count |
 | `rooms/{code}/pdfChunks/{n}` | the PDF, base64, in ~600 KB pieces (books up to 30 MB) |
 | `rooms/{code}/progress/{uid}` | each reader's page, typing indicator, room-open time |
-| `rooms/{code}/messages/{id}` | chat messages, with each reader's reactions |
-| `rooms/{code}/music/state` | the shared Spotify playback state |
+| `rooms/{code}/messages/{id}` | chat messages, with each reader's reactions (a new partner sees only messages from when they joined) |
+| `rooms/{code}/music/state` | the Jam: the shared song queue and playback position, and the ambience sound |
 
 Ending a room (host only) deletes the room and everything under it.
 
@@ -95,9 +96,20 @@ music panel shows that `VITE_SPOTIFY_CLIENT_ID` is not set.
    the production build, set `VITE_SPOTIFY_REDIRECT` to the production URI in
    your hosting provider's build environment.
 
+The Jam reads playlist songs with `GET /playlists/{id}/items` (Spotify
+replaced `/tracks` with it in February 2026). Spotify's own editorial
+playlists return 404 to apps, so they show an error in the picker.
+
 The app uses PKCE, so there is no client secret. Playback needs Spotify Premium.
 Adding a scope to `SCOPES` in `src/Usespotify.js` means every existing user
 has to reconnect Spotify.
+
+### Ambience sounds (optional)
+
+The Ambience tab offers Rain, Café and Fireplace, played on a loop. Put the
+files in `public/ambience/` as `rain.mp3`, `cafe.mp3` and `fireplace.mp3`;
+a sound whose file is missing is not offered. Make sure you have the right to
+use the recordings.
 
 ## Running
 
@@ -169,11 +181,13 @@ src/
   config.js              Firebase setup from env.js
   Db.js                  all Firestore reads and writes
   Useroom.js             live room state: pages, chat, typing, reactions
-  Usespotify.js          Spotify sign-in, tokens, player and music sync
+  Usespotify.js          Spotify sign-in, tokens, player and the Jam queue
+  Ambience.js            the shared background sound and its per-device volume
   screens/
     AuthScreen.jsx       sign in / sign up
     ConfigError.jsx      "not configured" screen
     Homepage.jsx         upload a book, share or join a room
     ProfilePage.jsx      name and colour
-    ReadPage.jsx         the reader, chat, contents, music panel (loaded on demand)
+    ReadPage.jsx         the reader, chat, contents (loaded on demand)
+    JamPanel.jsx         the Jam and Ambience panel
 ```

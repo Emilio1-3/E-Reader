@@ -26,10 +26,17 @@ export function useRoom({
 	const [loaded, setLoaded] = useState(false);
 	const [livePartner, setLivePartner] = useState(null);
 	const [roomEnded, setRoomEnded] = useState(false);
+	// Name of the partner who just left this room (host's view), until dismissed.
+	const [partnerLeft, setPartnerLeft] = useState(null);
+	const lastPartnerRef = useRef(null); // { id, name } from the previous room snapshot
 	// Sender lookups for chat: names from the room doc, colours (and fallback
 	// names) from each sender's user record, read once and cached.
 	const [roomNames, setRoomNames] = useState({});
 	const [userRecords, setUserRecords] = useState({});
+	// Which messages I may read, from the room doc: { roomId, since }. since is
+	// null for the host (everything) and the partner's partnerJoinedAt in ms
+	// otherwise (null when the room has none). Unknown until the room loads.
+	const [chatAccess, setChatAccess] = useState(null);
 	const [activePartnerId, setActivePartnerId] = useState(
 		seedPartnerUserId || null,
 	);
@@ -57,6 +64,7 @@ export function useRoom({
 	useEffect(() => {
 		if (!roomId || !myUserId) return;
 		nameCheckedRef.current = false;
+		lastPartnerRef.current = null;
 		return subscribeToRoom(roomId, (roomData) => {
 			// Room doc gone: the host ended the room.
 			if (!roomData) { setRoomEnded(true); return; }
@@ -72,6 +80,8 @@ export function useRoom({
 			});
 
 			const amHost = myUserId === hostId;
+			const since = amHost ? null : roomData.partnerJoinedAt?.toMillis?.() ?? null;
+			setChatAccess((prev) => (prev?.roomId === roomId && prev.since === since ? prev : { roomId, since }));
 
 			// Once per opening: if my profile name differs from my name stored on
 			// the room (I renamed myself since), update only my own name field.
@@ -87,6 +97,17 @@ export function useRoom({
 			}
 
 			if (amHost) {
+				// My partner left (seen while I'm in the room): back to waiting.
+				const previous = lastPartnerRef.current;
+				lastPartnerRef.current = partnerId ? { id: partnerId, name: partnerName } : null;
+				if (!partnerId && previous) {
+					setPartnerLeft(previous.name || 'Your partner');
+					setLivePartner({ userId: 'pending', name: 'Waiting…', color: '#999' });
+					setActivePartnerId(null);
+					hidePartnerTyping();
+					return;
+				}
+				if (partnerId) setPartnerLeft(null);
 				// I am the host — my partner is whoever joined as partnerId
 				if (partnerId && partnerName) {
 					setLivePartner((prev) => ({
@@ -108,7 +129,7 @@ export function useRoom({
 				}
 			}
 		});
-	}, [roomId, myUserId]);
+	}, [roomId, myUserId, hidePartnerTyping]);
 
 	// ── 1b. Stamp openedAt on my progress doc (gives the server clock estimate) ──
 	useEffect(() => {
@@ -148,18 +169,22 @@ export function useRoom({
 
 	// ── 3. Subscribe to messages ─────────────────────────────────────────────────
 	// A new message from the other reader hides their typing indicator at once.
+	// Waits for the room doc: the partner's query must carry the same time
+	// filter as the rules (only messages from when they joined).
+	const chatSince = chatAccess?.roomId === roomId ? chatAccess.since : undefined;
 	useEffect(() => {
-		if (!roomId) return;
+		if (!roomId || chatSince === undefined) return;
 		let seen = null;
 		return subscribeToMessages({
 			roomId,
+			since: chatSince,
 			onChange: (msgs) => {
 				if (seen && msgs.some((m) => m.userId !== myUserId && !seen.has(m.id))) hidePartnerTyping();
 				seen = new Set(msgs.map((m) => m.id));
 				setMessages(msgs);
 			},
 		});
-	}, [roomId, myUserId, hidePartnerTyping]);
+	}, [roomId, myUserId, chatSince, hidePartnerTyping]);
 
 	// ── 4. Load each sender's user record once (for name/colour) ───────────────
 	const senderIds = useMemo(() => {
@@ -276,6 +301,8 @@ export function useRoom({
 		loaded,
 		livePartner: resolvedPartner,
 		roomEnded,
+		partnerLeft,
+		dismissPartnerLeft: () => setPartnerLeft(null),
 		partnerTyping,
 		notifyTyping,
 		stopTyping,

@@ -16,11 +16,16 @@ import {
 	deleteDoc,
 	addDoc,
 	collection,
+	query,
+	where,
 	writeBatch,
 	serverTimestamp,
 	arrayUnion,
 	arrayRemove,
 	FieldPath,
+	Timestamp,
+	orderBy,
+	limitToLast,
 } from 'firebase/firestore';
 
 const HOST = 'alice';
@@ -59,12 +64,17 @@ async function seed() {
 	});
 }
 
-// Mirrors joinRoom() in src/Db.js.
+// Mirrors joinRoom() in src/Db.js (re-joining keeps the original partnerJoinedAt).
 async function join(db, roomId, uid, name) {
+	const roomSnap = await getDoc(doc(db, 'rooms', roomId));
+	const rejoin = roomSnap.data()?.partnerId === uid;
 	const progressRef = doc(db, 'rooms', roomId, 'progress', uid);
 	const progressSnap = await getDoc(progressRef);
 	const batch = writeBatch(db);
-	batch.update(doc(db, 'rooms', roomId), { partnerId: uid, partnerName: name, updatedAt: serverTimestamp() });
+	batch.update(doc(db, 'rooms', roomId), {
+		partnerId: uid, partnerName: name, updatedAt: serverTimestamp(),
+		...(rejoin ? {} : { partnerJoinedAt: serverTimestamp() }),
+	});
 	if (!progressSnap.exists()) batch.set(progressRef, { currentPage: 0, updatedAt: serverTimestamp() });
 	await batch.commit();
 }
@@ -77,6 +87,72 @@ before(async () => {
 });
 after(async () => { await testEnv?.cleanup(); });
 beforeEach(async () => { await testEnv.clearFirestore(); await seed(); });
+
+// Mirrors leaveRoom() in src/Db.js.
+async function leave(db, roomId, uid) {
+	const batch = writeBatch(db);
+	batch.update(doc(db, 'rooms', roomId), { partnerId: null, partnerName: null, partnerJoinedAt: null, updatedAt: serverTimestamp() });
+	batch.delete(doc(db, 'rooms', roomId, 'progress', uid));
+	await batch.commit();
+}
+
+describe('listing my rooms ("My books")', () => {
+	const rooms = (db) => collection(db, 'rooms');
+	it('the host can list the rooms they host', async () => {
+		const snap = await assertSucceeds(getDocs(query(rooms(dbFor(HOST)), where('hostId', '==', HOST))));
+		if (snap.size !== 2) throw new Error(`expected 2 rooms, got ${snap.size}`);
+	});
+	it('the partner can list the rooms they joined', async () => {
+		const snap = await assertSucceeds(getDocs(query(rooms(dbFor(PARTNER)), where('partnerId', '==', PARTNER))));
+		if (snap.size !== 1) throw new Error(`expected 1 room, got ${snap.size}`);
+	});
+	it('nobody can list all rooms', async () => {
+		await assertFails(getDocs(rooms(dbFor(HOST))));
+		await assertFails(getDocs(rooms(dbFor(STRANGER))));
+	});
+	it("cannot list another user's rooms", async () => {
+		await assertFails(getDocs(query(rooms(dbFor(STRANGER)), where('hostId', '==', HOST))));
+		await assertFails(getDocs(query(rooms(dbFor(STRANGER)), where('partnerId', '==', PARTNER))));
+		await assertFails(getDocs(query(rooms(dbFor(HOST)), where('partnerId', '==', PARTNER))));
+	});
+	it('signed-out users cannot list rooms', async () => {
+		await assertFails(getDocs(query(rooms(testEnv.unauthenticatedContext().firestore()), where('hostId', '==', HOST))));
+	});
+});
+
+describe('leaving a room', () => {
+	it('the partner can leave: clears partnerId/partnerName and deletes their own progress', async () => {
+		await assertSucceeds(leave(dbFor(PARTNER), FULL_ROOM, PARTNER));
+	});
+	it('after the partner left, someone else can join', async () => {
+		await leave(dbFor(PARTNER), FULL_ROOM, PARTNER);
+		await assertSucceeds(join(dbFor(STRANGER), FULL_ROOM, STRANGER, 'Carol'));
+	});
+	it('the partner cannot change anything else while leaving', async () => {
+		const db = dbFor(PARTNER);
+		await assertFails(updateDoc(doc(db, 'rooms', FULL_ROOM), { partnerId: null, partnerName: null, bookTitle: 'Mine now' }));
+		await assertFails(updateDoc(doc(db, 'rooms', FULL_ROOM), { partnerId: null, partnerName: null, hostId: PARTNER }));
+		await assertFails(updateDoc(doc(db, 'rooms', FULL_ROOM), { partnerId: null, partnerName: null, totalChunks: 0 }));
+		await assertFails(updateDoc(doc(db, 'rooms', FULL_ROOM), { partnerId: STRANGER, partnerName: 'Carol' }));
+	});
+	it("the partner cannot delete the host's progress while leaving", async () => {
+		const db = dbFor(PARTNER);
+		const batch = writeBatch(db);
+		batch.update(doc(db, 'rooms', FULL_ROOM), { partnerId: null, partnerName: null });
+		batch.delete(doc(db, 'rooms', FULL_ROOM, 'progress', HOST));
+		await assertFails(batch.commit());
+	});
+	it('the partner cannot delete their own progress without leaving', async () => {
+		await assertFails(deleteDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'progress', PARTNER)));
+	});
+	it('a stranger cannot clear the partner', async () => {
+		await assertFails(updateDoc(doc(dbFor(STRANGER), 'rooms', FULL_ROOM), { partnerId: null, partnerName: null }));
+		await assertFails(leave(dbFor(STRANGER), FULL_ROOM, PARTNER));
+	});
+	it('the host cannot clear the partner either', async () => {
+		await assertFails(updateDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM), { partnerId: null, partnerName: null }));
+	});
+});
 
 describe('creating rooms', () => {
 	it('host can create a room with their own progress in one batch (as createRoom does)', async () => {
@@ -137,6 +213,96 @@ describe('c. joining', () => {
 	});
 	it('the partner can re-join (re-write their name)', async () => {
 		await assertSucceeds(join(dbFor(PARTNER), FULL_ROOM, PARTNER, 'Bobby'));
+	});
+	it('cannot change another field even with a valid partnerJoinedAt', async () => {
+		await assertFails(updateDoc(doc(dbFor(STRANGER), 'rooms', OPEN_ROOM), {
+			partnerId: STRANGER, partnerName: 'Carol', partnerJoinedAt: serverTimestamp(), bookTitle: 'Mine now',
+		}));
+	});
+});
+
+describe('chat history for a new partner (partnerJoinedAt)', () => {
+	const ROOM = 'HIST01';
+	const messages = (uid) => collection(dbFor(uid), 'rooms', ROOM, 'messages');
+	// The query useRoom makes for a partner: from partnerJoinedAt on, newest 100.
+	const partnerQuery = (uid, joinedAt) =>
+		query(messages(uid), where('ts', '>=', joinedAt), orderBy('ts', 'asc'), limitToLast(100));
+	const joinedAt = async (uid) => (await getDoc(doc(dbFor(uid), 'rooms', ROOM))).data().partnerJoinedAt;
+
+	beforeEach(async () => {
+		// Bob was the partner and chatted with Alice an hour ago, then left.
+		await testEnv.withSecurityRulesDisabled(async (ctx) => {
+			const db = ctx.firestore();
+			const hourAgo = Timestamp.fromMillis(Date.now() - 3_600_000);
+			await setDoc(doc(db, 'rooms', ROOM), {
+				hostId: HOST, hostName: 'Alice', partnerId: null, partnerName: null, partnerJoinedAt: null,
+				bookTitle: 'Book', totalChunks: 1,
+			});
+			await setDoc(doc(db, 'rooms', ROOM, 'messages', 'old'), { userId: PARTNER, text: 'secret', ts: hourAgo });
+		});
+		await join(dbFor(STRANGER), ROOM, STRANGER, 'Carol');
+		await setDoc(doc(dbFor(HOST), 'rooms', ROOM, 'messages', 'new'), { userId: HOST, text: 'welcome', ts: serverTimestamp() });
+	});
+
+	it('joining stores partnerJoinedAt as the server time', async () => {
+		if (!(await joinedAt(STRANGER))) throw new Error('partnerJoinedAt missing');
+	});
+	it('a new partner cannot read a message from before they joined, by id', async () => {
+		await assertFails(getDoc(doc(messages(STRANGER), 'old')));
+	});
+	it('a new partner cannot read earlier messages by query', async () => {
+		await assertFails(getDocs(messages(STRANGER)));
+		await assertFails(getDocs(query(messages(STRANGER), orderBy('ts', 'asc'), limitToLast(100))));
+		await assertFails(getDocs(query(messages(STRANGER), where('ts', '>=', Timestamp.fromMillis(0)))));
+	});
+	it('a new partner reads messages sent after joining (the app\'s query)', async () => {
+		await assertSucceeds(getDoc(doc(messages(STRANGER), 'new')));
+		const snap = await assertSucceeds(getDocs(partnerQuery(STRANGER, await joinedAt(STRANGER))));
+		const ids = snap.docs.map((d) => d.id).join(',');
+		if (ids !== 'new') throw new Error(`expected only "new", got "${ids}"`);
+	});
+	it('the host reads messages from before and after the partner joined', async () => {
+		await assertSucceeds(getDoc(doc(messages(HOST), 'old')));
+		await assertSucceeds(getDoc(doc(messages(HOST), 'new')));
+		const snap = await assertSucceeds(getDocs(messages(HOST)));
+		if (snap.size !== 2) throw new Error(`expected 2 messages, got ${snap.size}`);
+	});
+	it('a partner in a room without partnerJoinedAt reads everything', async () => {
+		await assertSucceeds(getDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'messages', 'm1')));
+		const snap = await assertSucceeds(getDocs(collection(dbFor(PARTNER), 'rooms', FULL_ROOM, 'messages')));
+		if (snap.size !== 2) throw new Error(`expected 2 messages, got ${snap.size}`);
+	});
+	it('a backdated or missing partnerJoinedAt on join is refused', async () => {
+		const ref = doc(dbFor(STRANGER), 'rooms', OPEN_ROOM);
+		await assertFails(updateDoc(ref, {
+			partnerId: STRANGER, partnerName: 'Carol', partnerJoinedAt: Timestamp.fromMillis(Date.now() - 3_600_000),
+		}));
+		await assertFails(updateDoc(ref, { partnerId: STRANGER, partnerName: 'Carol' }));
+	});
+	it('the partner cannot move partnerJoinedAt after joining', async () => {
+		await assertFails(updateDoc(doc(dbFor(STRANGER), 'rooms', ROOM), { partnerJoinedAt: Timestamp.fromMillis(0) }));
+		await assertFails(updateDoc(doc(dbFor(STRANGER), 'rooms', ROOM), { partnerJoinedAt: null }));
+	});
+	it('the host cannot write partnerJoinedAt', async () => {
+		await assertFails(updateDoc(doc(dbFor(HOST), 'rooms', ROOM), { partnerJoinedAt: Timestamp.fromMillis(0) }));
+		await assertFails(updateDoc(doc(dbFor(HOST), 'rooms', ROOM), { partnerJoinedAt: null }));
+	});
+	it('leaving must clear partnerJoinedAt', async () => {
+		const db = dbFor(STRANGER);
+		const batch = writeBatch(db);
+		batch.update(doc(db, 'rooms', ROOM), { partnerId: null, partnerName: null, updatedAt: serverTimestamp() });
+		batch.delete(doc(db, 'rooms', ROOM, 'progress', STRANGER));
+		await assertFails(batch.commit());
+		await assertSucceeds(leave(db, ROOM, STRANGER));
+	});
+	it('the next partner after a leave does not see the previous partner\'s chat', async () => {
+		await setDoc(doc(dbFor(STRANGER), 'rooms', ROOM, 'messages', 'carol1'), { userId: STRANGER, text: 'bye', ts: serverTimestamp() });
+		await leave(dbFor(STRANGER), ROOM, STRANGER);
+		await new Promise((r) => setTimeout(r, 5)); // the next join gets a later server time
+		await join(dbFor(PARTNER), ROOM, PARTNER, 'Bob');
+		await assertFails(getDoc(doc(messages(PARTNER), 'carol1')));
+		const snap = await assertSucceeds(getDocs(partnerQuery(PARTNER, await joinedAt(PARTNER))));
+		if (snap.size !== 0) throw new Error(`expected no messages, got ${snap.size}`);
 	});
 });
 

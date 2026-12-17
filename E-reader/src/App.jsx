@@ -6,6 +6,7 @@ import HomePage    from "./screens/Homepage";
 import ProfilePage from "./screens/ProfilePage";
 import { handleSpotifyRedirect } from "./Usespotify";
 import { AppContext } from "./AppContext";
+import { takeInviteFromUrl, getPendingInvite, clearPendingInvite } from "./invite";
 
 // The reader (and pdf.js, which it loads itself) is a separate chunk, fetched
 // when a room is opened. If that fetch fails, show a Reload screen instead of
@@ -49,10 +50,16 @@ if (spotifyReturn?.roomId) {
   } catch { /* storage blocked: the app starts on the home screen instead */ }
 }
 
+// Invite link (?join=CODE): taken out of the address bar on load and kept until
+// used. A fresh invite opens on the home screen, which joins the room (right
+// away when signed in, otherwise just after sign-in or sign-up).
+const inviteFromUrl = takeInviteFromUrl();
+
 export default function App() {
   const { user, profile, loading, error: authError, retry } = useAuth();
 
   const [page, setPage] = useState(() => {
+    if (inviteFromUrl) return "home";
     try { return sessionStorage.getItem(PAGE_KEY) || "home"; } catch { return "home"; }
   });
   const [session, setSessionState] = useState(() => {
@@ -62,10 +69,11 @@ export default function App() {
     } catch { return null; }
   });
 
-  const [pendingRoomCode, setPendingRoomCode] = useState(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get("room") || null;
-  });
+  const [pendingJoin, setPendingJoin] = useState(() => inviteFromUrl || getPendingInvite());
+  const consumePendingJoin = useCallback(() => {
+    clearPendingInvite();
+    setPendingJoin(null);
+  }, []);
 
   // Stable, so screens can list them as effect dependencies.
   const setSession = useCallback((updater) => {
@@ -115,17 +123,13 @@ export default function App() {
     );
   }
 
-  if (!user) return <AuthScreen pendingRoomCode={pendingRoomCode} />;
+  if (!user) return <AuthScreen pendingRoomCode={pendingJoin} />;
 
   const authedNavigate = (to, data = {}) => {
     if (data.session) {
       data.session.userId = user.uid;
       data.session.name   = profile?.displayName || user.displayName || "Reader";
       data.session.color  = profile?.color       || "#c2783a";
-    }
-    if (to === "reader") {
-      window.history.replaceState({}, "", window.location.pathname);
-      setPendingRoomCode(null);
     }
     if (to === "home") {
       try { sessionStorage.removeItem(SESSION_KEY); sessionStorage.removeItem(PAGE_KEY); }
@@ -140,7 +144,7 @@ export default function App() {
   return (
     <AppContext.Provider value={{ page, session: readerSession, setSession, navigate: authedNavigate, user, profile }}>
       <div style={{ fontFamily: "'Lora', Georgia, serif", minHeight: "100vh" }}>
-        {page === "home"    && <HomePage pendingRoomCode={pendingRoomCode} />}
+        {page === "home"    && <HomePage pendingJoinCode={pendingJoin} onPendingJoinUsed={consumePendingJoin} />}
         {page === "reader"  && <Suspense fallback={<Splash />}><ReaderPage /></Suspense>}
         {page === "profile" && <ProfilePage />}
       </div>
