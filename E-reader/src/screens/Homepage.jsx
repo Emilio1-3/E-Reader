@@ -1,6 +1,6 @@
 // src/screens/Homepage.jsx
-import { useState, useRef, useEffect, useSyncExternalStore } from "react";
-import { useApp } from "../App";
+import { useState, useRef, useSyncExternalStore } from "react";
+import { useApp } from "../AppContext";
 import { createRoom, joinRoom, getRoom, uploadPdfChunked, setRoomBookUploaded, deleteRoom, chunkCountFor, MAX_PDF_MB } from "../Db";
 
 const CODE_LENGTH   = 6;

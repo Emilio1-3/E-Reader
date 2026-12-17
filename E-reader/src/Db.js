@@ -1,7 +1,8 @@
-// src/firebase/Db.js
+// src/Db.js
 import {
 	doc,
 	getDoc,
+	getDocFromCache,
 	getDocs,
 	deleteDoc,
 	setDoc,
@@ -316,14 +317,55 @@ export async function deleteRoom(roomId, { chunkCount = 0 } = {}) {
 	await deleteDoc(roomRef);
 }
 
+// ─── SERVER CLOCK ─────────────────────────────────────────────────────────────
+// This device's clock can be wrong by minutes. Each confirmed serverTimestamp
+// write of my own gives one sample: the server time S was stamped somewhere
+// between sending (t0) and the server's acknowledgement (t1), so
+// offset = S - (t0 + t1) / 2, accurate to within (t1 - t0) / 2. The sample with
+// the shortest round trip is kept.
+
+const MAX_CLOCK_RTT_MS = 10_000; // slower round trips are too imprecise to use
+let clockSample = null; // { offset, rtt }
+
+function noteServerTime(serverMs, sentAt, ackAt) {
+	const rtt = ackAt - sentAt;
+	if (!Number.isFinite(serverMs) || rtt < 0 || rtt > MAX_CLOCK_RTT_MS) return;
+	if (!clockSample || rtt <= clockSample.rtt) {
+		clockSample = { offset: serverMs - (sentAt + ackAt) / 2, rtt };
+	}
+}
+
+/** True once at least one confirmed write has given a clock estimate. */
+export const hasServerClock = () => clockSample !== null;
+
+/** The server's current time in ms, by this device's corrected clock. */
+export const serverNow = () => Date.now() + (clockSample?.offset ?? 0);
+
+/** setDoc(merge) with field = serverTimestamp(), then take a clock sample from it. */
+async function writeStamped(ref, data, field) {
+	const sentAt = Date.now();
+	await setDoc(ref, { ...data, [field]: serverTimestamp() }, { merge: true });
+	const ackAt = Date.now(); // resolves when the server has acknowledged the write
+	try {
+		const snap = await getDocFromCache(ref); // has the server's value after the ack
+		noteServerTime(snap.data()?.[field]?.toMillis?.(), sentAt, ackAt);
+	} catch {
+		// Not in the cache (persistence off): no sample this time; later writes add one.
+	}
+}
+
 // ─── PROGRESS ─────────────────────────────────────────────────────────────────
 
 export async function saveProgress({ roomId, userId, currentPage }) {
-	await setDoc(
-		doc(db, 'rooms', roomId, 'progress', userId),
-		{ currentPage, updatedAt: serverTimestamp() },
-		{ merge: true },
-	);
+	await writeStamped(doc(db, 'rooms', roomId, 'progress', userId), { currentPage }, 'updatedAt');
+}
+
+/**
+ * Written once each time a reader opens a room: openedAt on their own progress
+ * doc. Its main purpose is the server clock sample above.
+ */
+export async function markRoomOpened({ roomId, userId }) {
+	await writeStamped(doc(db, 'rooms', roomId, 'progress', userId), {}, 'openedAt');
 }
 
 /** Mark me as typing (typingAt = now) or not typing (null) on my progress doc. */
@@ -450,14 +492,19 @@ export async function saveMusicState(roomId, state) {
 }
 
 /**
- * onChange(data) with data.updatedAtMs (server time in ms). Local echoes of
- * this client's own pending writes are skipped; the confirmed copy follows.
+ * onChange(data, isFirst) with data.updatedAtMs (server time in ms). isFirst is
+ * true for the doc that already existed when subscribing (the first snapshot),
+ * false for changes that arrive live. Local echoes of this client's own pending
+ * writes are skipped; the confirmed copy follows.
  */
 export function subscribeMusicState(roomId, onChange) {
+	let first = true;
 	return onSnapshot(doc(db, 'rooms', roomId, 'music', 'state'), (snap) => {
+		const isFirst = first;
+		first = false;
 		if (!snap.exists() || snap.metadata.hasPendingWrites) return;
 		const data = snap.data();
-		onChange({ ...data, updatedAtMs: data.updatedAt?.toMillis?.() ?? null });
+		onChange({ ...data, updatedAtMs: data.updatedAt?.toMillis?.() ?? null }, isFirst);
 	});
 }
 

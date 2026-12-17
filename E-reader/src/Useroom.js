@@ -1,4 +1,4 @@
-// src/firebase/Useroom.js
+// src/Useroom.js
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
 	subscribeToProgress,
@@ -9,6 +9,7 @@ import {
 	setTyping,
 	setMyReaction,
 	saveProgress,
+	markRoomOpened,
 	sendMessage as dbSendMessage,
 } from './Db';
 
@@ -107,6 +108,12 @@ export function useRoom({
 				}
 			}
 		});
+	}, [roomId, myUserId]);
+
+	// ── 1b. Stamp openedAt on my progress doc (gives the server clock estimate) ──
+	useEffect(() => {
+		if (!roomId || !myUserId) return;
+		markRoomOpened({ roomId, userId: myUserId }).catch((e) => console.warn('openedAt:', e));
 	}, [roomId, myUserId]);
 
 	// ── 2. Subscribe to progress ─────────────────────────────────────────────────

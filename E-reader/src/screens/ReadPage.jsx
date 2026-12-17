@@ -1,8 +1,7 @@
 // src/screens/ReadPage.jsx
 import { useState, useEffect, useRef, useCallback, useEffectEvent } from 'react';
-import * as pdfjs from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { useApp } from '../App';
+import { useApp } from '../AppContext';
 import { useRoom } from '../Useroom';
 import {
 	getRoom,
@@ -12,10 +11,23 @@ import {
 } from '../Db';
 import { useSpotify, searchTracks, playlistTrackCount, shouldOpenMusic, clearOpenMusic } from '../Usespotify';
 
-pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+// pdf.js (~400 kB) is loaded on first use, not with the app. One shared load;
+// a failed load (e.g. offline) is retried next time.
+let pdfjsPromise = null;
+function loadPdfjs() {
+	if (!pdfjsPromise) {
+		pdfjsPromise = import('pdfjs-dist')
+			.then((pdfjs) => { pdfjs.GlobalWorkerOptions.workerSrc = workerUrl; return pdfjs; })
+			.catch((e) => { pdfjsPromise = null; throw e; });
+	}
+	return pdfjsPromise;
+}
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-const haptic = (ms = 8) => { try { navigator.vibrate?.(ms); } catch {} };
+const haptic = (ms = 8) => {
+	try { navigator.vibrate?.(ms); }
+	catch { /* vibration blocked or unsupported: haptics are optional */ }
+};
 
 const timeAgo = (ts) => {
 	const d = Math.floor((Date.now() - ts) / 1000);
@@ -786,7 +798,7 @@ function MobileNavBar({
 	me, partner, partnerPage, currentPage, unreadCount,
 	onOpenChat, onOpenToc, onOpenMusic,
 	tocOpen, chatOpen, musicOpen,
-	toast, onDismissToast, hasChapters, spotifyConnected, nowPlaying,
+	toast, onDismissToast, hasChapters, spotifyConnected,
 	onPrev, onNext, totalPages,
 	theme, onCycleTheme,
 }) {
@@ -999,9 +1011,8 @@ function EmojiPicker({ onSelect, onClose }) {
 }
 
 // ─── SwipeableMessage ─────────────────────────────────────────────────────────
-function SwipeableMessage({ msg, isMe, isLast, myUserId, allMessages, reactions, onReply, onReact, onContextMenu, partnerColor, onRetry, onRemove }) {
+function SwipeableMessage({ msg, isMe, isLast, myUserId, reactions, onReply, onReact, onContextMenu, partnerColor, onRetry, onRemove }) {
 	const [swipeDx, setSwipeDx] = useState(0);
-	const [hinted, setHinted] = useState(false);
 	const swipeStartX = useRef(null);
 	const swipeStartY = useRef(null);
 	const didTrigger = useRef(false);
@@ -1024,8 +1035,6 @@ function SwipeableMessage({ msg, isMe, isLast, myUserId, allMessages, reactions,
 			if (dx > 52 && !didTrigger.current) {
 				didTrigger.current = true;
 				haptic(12);
-				setHinted(true);
-				setTimeout(() => setHinted(false), 400);
 			}
 		}
 	};
@@ -1215,13 +1224,12 @@ function TypingBubble({ partner }) {
 }
 
 // ─── Chat Sidebar ─────────────────────────────────────────────────────────────
-function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose, isMobile, bookTitle, myName, myColor, partnerTyping, onTyping, onTypingStop, onReact }) {
+function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose, isMobile, myName, myColor, partnerTyping, onTyping, onTypingStop, onReact }) {
 	const [text, setText] = useState('');
 	const [emojiOpen, setEmojiOpen] = useState(false);
 	const [replyTo, setReplyTo] = useState(null);
 	const [popup, setPopup] = useState(null);
 	const [inputOffset, setInputOffset] = useState(0);
-	const [readUpTo, setReadUpTo] = useState(null);
 
 	// ── Optimistic messages: shown instantly by sender, replaced by the server
 	//    copy with the same clientId. A failed send stays, marked "Not sent".
@@ -1229,7 +1237,6 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 
 	const endRef = useRef();
 	const inputRef = useRef();
-	const prevPartnerMsgCount = useRef(0);
 
 	// Merge Firebase messages with the pending ones not yet echoed back.
 	// Old messages without a clientId are simply shown as they are.
@@ -1262,22 +1269,6 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 	}, [allMessages.length, partnerTyping]);
 
 	useEffect(() => { setTimeout(() => inputRef.current?.focus(), 80); }, []);
-
-	useEffect(() => {
-		const partnerMsgs = messages.filter(m => m.userId !== myUserId);
-		if (partnerMsgs.length > prevPartnerMsgCount.current) {
-			const last = partnerMsgs[partnerMsgs.length - 1];
-			if (last) setReadUpTo(last.id);
-		}
-		prevPartnerMsgCount.current = partnerMsgs.length;
-	}, [messages, myUserId]);
-
-	useEffect(() => {
-		const partnerMsgs = messages.filter(m => m.userId !== myUserId);
-		if (partnerMsgs.length > 0) {
-			setReadUpTo(partnerMsgs[partnerMsgs.length - 1].id);
-		}
-	}, [messages, myUserId]);
 
 	useEffect(() => {
 		if (!isMobile || !window.visualViewport) return;
@@ -1417,7 +1408,7 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 					</div>
 				)}
 
-				{grouped.map((msg, i) => {
+				{grouped.map((msg) => {
 					const isMe = msg.userId === myUserId;
 					const isLastMine = msg.id === lastMyMsgId;
 					return (
@@ -1427,7 +1418,6 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 							isMe={isMe}
 							isLast={isLastMine}
 							myUserId={myUserId}
-							allMessages={allMessages}
 							reactions={reactions}
 							partnerColor={partner.color}
 							onReply={setReplyTo}
@@ -1731,9 +1721,12 @@ function MusicSidebar({ sp, onClose, isMobile }) {
 							<div style={{ width: 24, height: 24, border: '2.5px solid rgba(29,185,84,0.3)', borderTopColor: '#1DB954', borderRadius: '50%', animation: 'spSpin 0.8s linear infinite' }} />
 							<p style={{ color: '#555', fontSize: '0.78rem' }}>Loading playlists…</p>
 						</div>
-					) : sp.playlists.length === 0 ? (
+					) : sp.playlistSections.length === 0 ? (
 						<p style={{ color: '#555', textAlign: 'center', padding: '2rem', fontSize: '0.82rem' }}>No playlists found.</p>
-					) : sp.playlists.map(pl => (
+					) : sp.playlistSections.map(sec => (
+						<section key={sec.title}>
+						<p style={{ color: '#888', fontSize: '0.62rem', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', padding: '0.6rem 1rem 0.3rem' }}>{sec.title}</p>
+						{sec.items.map(pl => (
 						<button
 							key={pl.id}
 							onClick={() => { sp.playPlaylist(pl.uri); setShowPlaylists(false); haptic(8); }}
@@ -1753,6 +1746,8 @@ function MusicSidebar({ sp, onClose, isMobile }) {
 								</p>
 							</div>
 						</button>
+						))}
+						</section>
 					))}
 				</div>
 
@@ -1894,7 +1889,9 @@ async function extractChapters(pdfDoc) {
 					const dest = typeof item.dest === 'string' ? await pdfDoc.getDestination(item.dest) : item.dest;
 					if (dest) { const ref = dest[0]; pageNum = (await pdfDoc.getPageIndex(ref)) + 1; }
 				}
-			} catch {}
+			} catch {
+				// A broken outline entry: skip it, keep the rest of the chapters.
+			}
 			if (pageNum !== null && item.title?.trim()) chapters.push({ title: item.title.trim(), page: pageNum, level });
 			if (item.items?.length) { for (const child of item.items) await resolveItem(child, level + 1); }
 		};
@@ -1911,7 +1908,7 @@ export default function ReaderPage() {
 	const isMobile = useIsMobile();
 	const isOnline = useOnline();
 	useWakeLock();
-	const { session, navigate, setSession, user } = useApp();
+	const { session, navigate, setSession } = useApp();
 	const { userId, name, color, roomId, partner } = session || {};
 
 	// Spotify lives here, not in the music panel, so music keeps playing (and
@@ -1933,17 +1930,24 @@ export default function ReaderPage() {
 	useEffect(() => { clearOpenMusic(); }, []);
 	const [jumpOpen, setJumpOpen] = useState(false);
 	const [theme, setTheme] = useState(0);
-	const [turnDir, setTurnDir] = useState(null);
 	const [floatingReactions, setFloatingReactions] = useState([]);
+
+	// The book as stored in the session when the download starts; reading it
+	// through an effect event keeps a later session change (e.g. the title we
+	// save below) from starting a second download.
+	const readSessionBook = useEffectEvent(() => session?.book);
 
 	useEffect(() => {
 		if (!roomId) return;
 		let alive = true;
 		setPdfLoading(true); setPdfError(''); setDownloadPct(0);
+		const book = readSessionBook();
+		const pdfjsReady = loadPdfjs(); // in parallel with the download
+		pdfjsReady.catch(() => { /* reported below, where it is awaited */ });
 		(async () => {
 			try {
-				let totalChunks = session?.book?.totalChunks;
-				let title = session?.book?.title;
+				let totalChunks = book?.totalChunks;
+				let title = book?.title;
 				if (!totalChunks) {
 					const room = await getRoom(roomId);
 					if (!room?.totalChunks) { if (alive) setPdfError('No PDF found for this room.'); return; }
@@ -1951,13 +1955,14 @@ export default function ReaderPage() {
 					if (alive) setSession((s) => ({ ...s, hostId: s.hostId || room.hostId, book: { ...s?.book, totalChunks, title } }));
 				}
 				const bytes = await downloadPdfChunked(roomId, totalChunks, (pct) => { if (alive) setDownloadPct(pct); });
+				const pdfjs = await pdfjsReady;
 				const pdfDocument = await pdfjs.getDocument({ data: bytes }).promise;
 				if (alive) { setPdfDoc(pdfDocument); setTotalPages(pdfDocument.numPages); const chs = await extractChapters(pdfDocument); if (alive) setChapters(chs); }
 			} catch (e) { console.error(e); if (alive) setPdfError(`Failed to load PDF: ${e.message}`); }
 			finally { if (alive) setPdfLoading(false); }
 		})();
 		return () => { alive = false; };
-	}, [roomId]);
+	}, [roomId, setSession]);
 
 	const { myPage, partnerPage, messages, savePage, sendMessage: firebaseSend, loaded, livePartner, roomEnded, partnerTyping, notifyTyping, stopTyping, toggleReaction } = useRoom({
 		roomId, myUserId: userId, partnerUserId: partner?.userId && partner.userId !== 'pending' ? partner.userId : null, myName: name, myColor: color,
@@ -1974,15 +1979,18 @@ export default function ReaderPage() {
 	const [swipeHint, setSwipeHint] = useState(null);
 	const prevMsgCount = useRef(0);
 	const scrollRef = useRef();
-	const restoredRef = useRef(false);
+	const [restored, setRestored] = useState(false);
 	const lastTapRef = useRef(0);
 	const tapRef = useRef(null); // the current touch, to tell taps from drags/pinches
 	const stageRef = useRef(null);
 	const { zoom, zoomRef, transformRef, resetZoom } = usePinchZoom({ enabled: isMobile, ready: !!pdfDoc, scrollRef, stageRef });
 
-	useEffect(() => {
-		if (loaded && !restoredRef.current) { restoredRef.current = true; const p = Math.max(1, Math.min(myPage + 1, totalPages || 9999)); setCurrentPage(p); }
-	}, [loaded, totalPages]);
+	// Once my saved page has loaded, open the book there (once per visit).
+	// Done during render, React's pattern for adjusting state to new data.
+	if (loaded && !restored) {
+		setRestored(true);
+		setCurrentPage(Math.max(1, Math.min(myPage + 1, totalPages || 9999)));
+	}
 
 	useEffect(() => {
 		if (messages.length > prevMsgCount.current) {
@@ -2001,14 +2009,12 @@ export default function ReaderPage() {
 
 	const cycleTheme = useCallback(() => setTheme(t => (t + 1) % 3), []);
 
-	const goToPage = useCallback((p, dir = null) => {
+	const goToPage = useCallback((p) => {
 		if (totalPages === 0) return;
 		const next = Math.max(1, Math.min(totalPages, p));
-		setTurnDir(dir);
 		setCurrentPage(next);
 		savePage(next - 1);
 		haptic(6);
-		setTimeout(() => setTurnDir(null), 300);
 	}, [totalPages, savePage]);
 
 	// ── End Room (host only) ──
@@ -2044,14 +2050,14 @@ export default function ReaderPage() {
 	// Swipes turn pages only at 1x; when zoomed, a drag pans the page instead.
 	const handleSwipeLeft = useCallback(() => {
 		if (!isMobile || totalPages === 0 || zoomRef.current > 1) return;
-		goToPage(currentPage + 1, 'left');
+		goToPage(currentPage + 1);
 		setSwipeHint('left');
 		setTimeout(() => setSwipeHint(null), 500);
 	}, [isMobile, totalPages, currentPage, goToPage, zoomRef]);
 
 	const handleSwipeRight = useCallback(() => {
 		if (!isMobile || totalPages === 0 || zoomRef.current > 1) return;
-		goToPage(currentPage - 1, 'right');
+		goToPage(currentPage - 1);
 		setSwipeHint('right');
 		setTimeout(() => setSwipeHint(null), 500);
 	}, [isMobile, totalPages, currentPage, goToPage, zoomRef]);
@@ -2290,7 +2296,6 @@ export default function ReaderPage() {
 						onSend={handleSend}
 						onClose={() => setChatOpen(false)}
 						isMobile={isMobile}
-						bookTitle={bookTitle}
 						partnerTyping={partnerTyping}
 						onTyping={notifyTyping}
 						onTypingStop={stopTyping}
@@ -2331,7 +2336,7 @@ export default function ReaderPage() {
 				unreadCount={unreadCount} onOpenChat={openChat} onOpenToc={openToc} onOpenMusic={openMusic}
 				tocOpen={tocOpen} chatOpen={chatOpen} musicOpen={musicOpen}
 				toast={toast} onDismissToast={() => setToast(null)}
-				hasChapters={chapters.length > 0} spotifyConnected={spotify.signedIn} nowPlaying={spotifyPlaying}
+				hasChapters={chapters.length > 0} spotifyConnected={spotify.signedIn}
 				onPrev={() => goToPage(currentPage - 1)} onNext={() => goToPage(currentPage + 1)}
 				totalPages={totalPages}
 			/>

@@ -260,6 +260,15 @@ describe('typing indicator', () => {
 	});
 });
 
+describe('room-open stamp (server clock estimate)', () => {
+	it('a reader can stamp openedAt on their own progress doc only; a stranger cannot', async () => {
+		await assertSucceeds(setDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM, 'progress', HOST), { openedAt: serverTimestamp() }, { merge: true }));
+		await assertSucceeds(setDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'progress', PARTNER), { openedAt: serverTimestamp() }, { merge: true }));
+		await assertFails(setDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM, 'progress', PARTNER), { openedAt: serverTimestamp() }, { merge: true }));
+		await assertFails(setDoc(doc(dbFor(STRANGER), 'rooms', FULL_ROOM, 'progress', STRANGER), { openedAt: serverTimestamp() }, { merge: true }));
+	});
+});
+
 describe('i. deleting a room', () => {
 	it('the host can delete all subcollection docs and then the room (as deleteRoom does)', async () => {
 		const db = dbFor(HOST);

@@ -1,6 +1,6 @@
 // src/screens/ProfilePage.jsx
 import { useState } from "react";
-import { useApp } from "../App";
+import { useApp } from "../AppContext";
 import { useAuth } from "../UseAuth";
 
 const COLORS = ["#c2783a","#6b8f71","#7a6fa0","#b5804a","#4f7fa3","#a05a6b","#c2785a","#4a8fa0"];

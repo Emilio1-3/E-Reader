@@ -2,8 +2,8 @@
 // Everything Spotify: sign-in (PKCE), tokens and refresh, the Web Playback SDK
 // player, and the shared rooms/{roomId}/music/state doc that keeps both readers
 // listening to the same thing. ReadPage only renders what useSpotify returns.
-import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from "react";
-import { saveMusicState, subscribeMusicState } from "./Db";
+import { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
+import { saveMusicState, subscribeMusicState, hasServerClock, serverNow } from "./Db";
 
 export const SPOTIFY_CLIENT_ID    = import.meta.env.VITE_SPOTIFY_CLIENT_ID || "";
 export const SPOTIFY_REDIRECT_URI = import.meta.env.VITE_SPOTIFY_REDIRECT  || window.location.origin + "/";
@@ -105,7 +105,7 @@ function storeTokens(data) {
 
 function endSession({ expired }) {
   clearTimeout(refreshTimer);
-  [K_TOKEN, K_REFRESH, K_EXPIRES].forEach(ss.remove);
+  [K_TOKEN, K_REFRESH, K_EXPIRES, K_CURATED].forEach(ss.remove);
   setAuth({
     token: null, refresh: null, expiresAt: 0, connecting: false,
     needsReconnect: expired,
@@ -264,68 +264,76 @@ export const shouldOpenMusic = (roomId) => !!roomId && ss.get(K_OPEN_MUSIC) === 
 export const clearOpenMusic  = () => ss.remove(K_OPEN_MUSIC);
 
 // ─── Playlists and search ─────────────────────────────────────────────────────
-// The user's own playlists (/me/playlists, all pages) plus Spotify-curated
-// mixes found by name. Since Nov 2024 Spotify can hide its own algorithmic and
-// editorial playlists from apps in Development Mode, so some of these searches
-// may return nothing; see the Part C report for how to check each one.
+// Two sections: Spotify-curated mixes found by name ("Made for you") and the
+// user's own playlists (/me/playlists, all pages). Since Nov 2024 Spotify can
+// hide its own algorithmic and editorial playlists from apps in Development
+// Mode; remove any term here that returns nothing or won't play.
 const CURATED_TERMS = [
-  "Daily Mix 1", "Daily Mix 2", "Daily Mix 3", "Daily Mix 4", "Daily Mix 5", "Daily Mix 6",
+  "Daily Mix 1", "Daily Mix 2", "Daily Mix 3",
   "daylist", "DJ", "Discover Weekly", "Release Radar", "On Repeat", "Repeat Rewind", "Your Top Songs",
 ];
 const CURATED_ORDER = [
   "daily mix", "daylist", " dj", "discover weekly", "release radar",
   "on repeat", "repeat rewind", "your top songs",
 ];
+// sessionStorage: curated search results, so the searches run once per session.
+const K_CURATED = "sp_curated";
 
-async function fetchAllPlaylists() {
-  const all  = [];
-  const seen = new Set();
-  const add  = (items) => {
-    for (const pl of items || []) {
-      if (!pl?.id || seen.has(pl.id)) continue;
-      seen.add(pl.id);
-      all.push(pl);
-    }
-  };
+const isSpotifyOwned = (pl) =>
+  pl?.owner?.id === "spotify" || pl?.owner?.display_name?.toLowerCase() === "spotify";
 
-  let firstError = null;
-  try {
-    let url   = "/me/playlists?limit=50";
-    let pages = 0;
-    while (url && pages < 10) {
-      const data = await spotifyFetch(url);
-      add(data?.items);
-      url = data?.next || null;
-      pages++;
-    }
-  } catch (e) {
-    firstError = e;
+function curatedRank(pl) {
+  const i = CURATED_ORDER.findIndex(k => (pl.name || "").toLowerCase().includes(k));
+  return i === -1 ? CURATED_ORDER.length : i;
+}
+
+/** The user's own playlists, all pages. Null entries are dropped. */
+async function fetchOwnPlaylists() {
+  const all = [];
+  let url   = "/me/playlists?limit=50";
+  let pages = 0;
+  while (url && pages < 10) {
+    const data = await spotifyFetch(url);
+    all.push(...(data?.items || []).filter(pl => pl?.id));
+    url = data?.next || null;
+    pages++;
   }
-
-  await Promise.allSettled(CURATED_TERMS.map(async (term) => {
-    // limit max is 10 since Feb 2026; 5 is the default.
-    const data = await spotifyFetch(`/search?q=${encodeURIComponent(term)}&type=playlist&limit=5`);
-    add((data?.playlists?.items || []).filter(
-      pl => pl?.owner?.id === "spotify" || pl?.owner?.display_name?.toLowerCase() === "spotify",
-    ));
-  }));
-
-  if (all.length === 0 && firstError) throw firstError;
-
-  all.sort((a, b) => {
-    const aS = a.owner?.id === "spotify" ? 1 : 0;
-    const bS = b.owner?.id === "spotify" ? 1 : 0;
-    if (aS !== bS) return bS - aS;
-    const aN = (a.name || "").toLowerCase();
-    const bN = (b.name || "").toLowerCase();
-    const aI = CURATED_ORDER.findIndex(k => aN.includes(k));
-    const bI = CURATED_ORDER.findIndex(k => bN.includes(k));
-    if (aI !== -1 && bI !== -1) return aI - bI;
-    if (aI !== -1) return -1;
-    if (bI !== -1) return 1;
-    return aN.localeCompare(bN);
-  });
   return all;
+}
+
+/**
+ * Spotify-owned playlists for each curated term, one search at a time. A 429
+ * (rate limited) stops the remaining searches; what loaded so far is kept but
+ * not cached, so the next session tries again. A complete run is cached in
+ * sessionStorage and reused, also when the music panel is reopened.
+ */
+async function fetchCuratedPlaylists() {
+  try {
+    const cached = JSON.parse(ss.get(K_CURATED) || "null");
+    if (Array.isArray(cached)) return cached;
+  } catch { /* corrupt cache: search again */ }
+
+  const found = [];
+  const seen  = new Set();
+  for (const term of CURATED_TERMS) {
+    let data;
+    try {
+      // limit max is 10 since Feb 2026; 5 is the default.
+      data = await spotifyFetch(`/search?q=${encodeURIComponent(term)}&type=playlist&limit=5`);
+    } catch (e) {
+      if (e.status === 429) return found; // rate limited: stop, show what we have
+      console.warn(`Curated search "${term}":`, e);
+      continue;
+    }
+    for (const pl of (data?.playlists?.items || [])) {
+      if (!pl?.id || !isSpotifyOwned(pl) || seen.has(pl.id)) continue; // drops null entries
+      seen.add(pl.id);
+      found.push(pl);
+    }
+  }
+  found.sort((a, b) => curatedRank(a) - curatedRank(b) || (a.name || "").localeCompare(b.name || ""));
+  ss.set(K_CURATED, JSON.stringify(found));
+  return found;
 }
 
 /** Song search (no extra scope needed). */
@@ -366,6 +374,27 @@ const playOn = (device, body) => spotifyFetch(`/me/player/play?device_id=${devic
   method: "PUT", body: JSON.stringify(body),
 });
 
+/**
+ * How far the controller's song has moved on since they wrote the doc, in ms.
+ * Never compares the server's updatedAt with this device's raw clock:
+ * - with a server clock estimate (see Db.js): serverNow() - updatedAt;
+ * - without one, for a doc that arrived live: the time since it arrived here
+ *   (it was written moments before), i.e. elapsed = 0 at arrival;
+ * - without one, for the doc that was already there when I subscribed: unknown
+ *   (null), so the caller waits for an estimate.
+ * Clamped to 0 … durationMs.
+ */
+function elapsedSince(d) {
+  if (!d.isPlaying) return 0;
+  let elapsed;
+  if (hasServerClock() && d.updatedAtMs) elapsed = serverNow() - d.updatedAtMs;
+  else if (d.live) elapsed = Date.now() - d.receivedAt;
+  else return null;
+  return Math.min(Math.max(0, elapsed), d.durationMs || Infinity);
+}
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
 // Same track, allowing for relinking (the SDK may play a regional copy).
 const sameTrack = (t, uri) => !!t && (t.uri === uri || t.linked_from?.uri === uri);
 
@@ -389,7 +418,8 @@ export function useSpotify({ roomId, myUserId, session }) {
   const [playerState,  setPlayerState]  = useState(null);
   const [playerError,  setPlayerError]  = useState(null);
   const [musicSync,    setMusicSync]    = useState(null);
-  const [lists,        setLists]        = useState({ loaded: false, items: [], error: null });
+  const [own,          setOwn]          = useState({ loaded: false, items: [], error: null });
+  const [curated,      setCurated]      = useState([]);
 
   const playerRef     = useRef(null);
   const deviceIdRef   = useRef(null);
@@ -410,16 +440,24 @@ export function useSpotify({ roomId, myUserId, session }) {
     const player = playerRef.current;
     if (!device || !player || !d?.trackUri || !d.controllerId) return;
     if (initial && !d.isPlaying) return; // don't load a paused song just because I connected
-    const seq     = ++applySeq.current;
-    const elapsed = d.isPlaying && d.updatedAtMs ? Math.max(0, Date.now() - d.updatedAtMs) : 0;
-    const target  = Math.max(0, (d.positionMs || 0) + elapsed);
-    const stale   = () => seq !== applySeq.current; // a newer doc arrived meanwhile
+    const seq   = ++applySeq.current;
+    const stale = () => seq !== applySeq.current; // a newer doc arrived meanwhile
+
+    // The doc predates this page and there's no clock estimate yet: the room-open
+    // stamp usually provides one within a second. Wait up to 5 s, then follow
+    // from the written position rather than not at all.
+    for (let i = 0; i < 20 && elapsedSince(d) === null; i++) {
+      await sleep(250);
+      if (stale()) return;
+    }
+    // Recomputed just before each use, so time spent in API calls is included.
+    const target = () => Math.max(0, (d.positionMs || 0) + (elapsedSince(d) ?? 0));
 
     try {
       const local = await player.getCurrentState();
       if (stale()) return;
       if (sameTrack(local?.track_window?.current_track, d.trackUri)) {
-        if (Math.abs((local.position || 0) - target) > DRIFT_MS) await player.seek(target);
+        if (Math.abs((local.position || 0) - target()) > DRIFT_MS) await player.seek(target());
         if (local.paused && d.isPlaying) await player.resume();
         if (!local.paused && !d.isPlaying) await player.pause();
         return;
@@ -428,14 +466,14 @@ export function useSpotify({ roomId, myUserId, session }) {
       const play = (body) => playOn(device, body);
       if (d.contextUri) {
         try {
-          await play({ context_uri: d.contextUri, offset: { uri: d.trackUri }, position_ms: target });
+          await play({ context_uri: d.contextUri, offset: { uri: d.trackUri }, position_ms: target() });
         } catch (e) {
           if (premiumMessage(e)) throw e;
           // The track isn't in that context for me (e.g. a regional copy): play it alone.
-          await play({ uris: [d.trackUri], position_ms: target });
+          await play({ uris: [d.trackUri], position_ms: target() });
         }
       } else {
-        await play({ uris: [d.trackUri], position_ms: target });
+        await play({ uris: [d.trackUri], position_ms: target() });
       }
       if (stale()) return;
       // Shuffle off, so my player's natural next track matches the controller's.
@@ -521,20 +559,37 @@ export function useSpotify({ roomId, myUserId, session }) {
     };
   }, [sdkReady, signedIn, myUserId, applyRemote, write]);
 
-  // ── Playlists, loaded once per sign-in ─────────────────────────────────────
+  // ── Playlists: own ones each room visit, curated ones once per session ─────
   useEffect(() => {
     if (!signedIn) return;
     let alive = true;
-    fetchAllPlaylists()
-      .then(items => { if (alive) setLists({ loaded: true, items, error: null }); })
-      .catch(e   => { if (alive) setLists({ loaded: true, items: [], error: "Couldn't load your playlists: " + e.message }); });
+    fetchOwnPlaylists()
+      .then(items => { if (alive) setOwn({ loaded: true, items, error: null }); })
+      .catch(e   => { if (alive) setOwn({ loaded: true, items: [], error: "Couldn't load your playlists: " + e.message }); });
+    fetchCuratedPlaylists()
+      .then(items => { if (alive) setCurated(items); })
+      .catch(e   => console.warn("Curated playlists:", e));
     return () => { alive = false; };
   }, [signedIn]);
+
+  // Spotify-owned playlists the user follows join "Made for you". Empty
+  // sections are left out.
+  const playlistSections = useMemo(() => {
+    const curatedIds = new Set(curated.map(pl => pl.id));
+    const madeForYou = [...curated, ...own.items.filter(pl => isSpotifyOwned(pl) && !curatedIds.has(pl.id))];
+    const yours      = own.items.filter(pl => !isSpotifyOwned(pl));
+    return [
+      { title: "Made for you",   items: madeForYou },
+      { title: "Your playlists", items: yours },
+    ].filter(sec => sec.items.length > 0);
+  }, [curated, own.items]);
 
   // ── The shared music doc ───────────────────────────────────────────────────
   useEffect(() => {
     if (!roomId) return;
-    return subscribeMusicState(roomId, (d) => {
+    return subscribeMusicState(roomId, (data, isFirst) => {
+      // live: written while I'm in the room (not the doc that was already there).
+      const d = { ...data, live: !isFirst, receivedAt: Date.now() };
       latestDocRef.current  = d;
       controllerRef.current = d.controllerId || null;
       setMusicSync(d);
@@ -578,7 +633,8 @@ export function useSpotify({ roomId, myUserId, session }) {
     setDeviceId(null);
     setPlayerState(null);
     setPlayerError(null);
-    setLists({ loaded: false, items: [], error: null });
+    setOwn({ loaded: false, items: [], error: null });
+    setCurated([]);
   }, []);
   const clearError = useCallback(() => {
     setPlayerError(null);
@@ -596,9 +652,9 @@ export function useSpotify({ roomId, myUserId, session }) {
     deviceId:         activeDevice,
     playerState:      signedIn ? playerState : null,
     musicSync,
-    playlists:        lists.items,
-    playlistsError:   lists.error,
-    loadingPlaylists: signedIn && !lists.loaded,
+    playlistSections,
+    playlistsError:   own.error,
+    loadingPlaylists: signedIn && !own.loaded,
     login, logout,
     playPlaylist, playTrack, togglePlay, nextTrack, prevTrack, seek, setVolume,
   };
