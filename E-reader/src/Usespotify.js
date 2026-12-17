@@ -3,7 +3,7 @@
 // player, and the shared rooms/{roomId}/music/state doc that keeps both readers
 // listening to the same thing. ReadPage only renders what useSpotify returns.
 import { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
-import { saveMusicState, subscribeMusicState, hasServerClock, serverNow } from "./Db";
+import { updateMusicState, subscribeMusicState, jamFrom, hasServerClock, serverNow } from "./Db";
 import { spotifyClientId, spotifyRedirectUri } from "./env";
 
 export const SPOTIFY_CLIENT_ID    = spotifyClientId;
@@ -346,58 +346,112 @@ export async function searchTracks(q) {
 /** Number of tracks in a playlist object. `tracks` was renamed `items` in Feb 2026. */
 export const playlistTrackCount = (pl) => (pl?.items ?? pl?.tracks)?.total ?? 0;
 
-// ─── The shared music doc ─────────────────────────────────────────────────────
-// rooms/{roomId}/music/state =
-//   { contextUri, trackUri, positionMs, isPlaying, controllerId, updatedAt,
-//     trackName, artistName, albumArt, albumName, durationMs }
-// The last five are display-only, for a reader who isn't connected to Spotify.
-// Whoever pressed a control last is the controller. Only the controller writes
-// natural changes (next track, end of a song). Everyone else applies the doc.
+/**
+ * Up to `max` songs of a playlist, in order (GET /playlists/{id}/items, which
+ * replaced /tracks in Feb 2026; each entry's song is in `item`, older
+ * responses used `track`). Episodes and local files are skipped.
+ */
+export async function fetchPlaylistTracks(playlistId, max = QUEUE_MAX) {
+  const tracks = [];
+  let url = `/playlists/${encodeURIComponent(playlistId)}/items?limit=100`;
+  try {
+    while (url && tracks.length < max) {
+      const data = await spotifyFetch(url);
+      for (const entry of (data?.items || [])) {
+        const t = entry?.item ?? entry?.track;
+        if (t?.type === "track" && t.uri && !entry.is_local && !t.is_local) tracks.push(t);
+      }
+      url = data?.next || null;
+    }
+  } catch (e) {
+    if (e.status === 403 || e.status === 404) {
+      const err = new Error("Spotify doesn't let apps read the songs in this playlist.");
+      err.status = e.status;
+      throw err;
+    }
+    throw e;
+  }
+  return tracks.slice(0, max);
+}
 
-function docFromState(s, controllerId) {
-  const t = s?.track_window?.current_track;
-  if (!t?.uri) return null;
+// ─── The Jam: one shared queue ────────────────────────────────────────────────
+// rooms/{roomId}/music/state (written only through updateMusicState, in a
+// transaction):
+//   queue        up to 100 songs { id, uri, name, artist, albumArt, durationMs, addedBy }
+//   currentId    the queue entry playing now (null: nothing, or the queue ran out)
+//   positionMs   its position at updatedAt (server time)
+//   isPlaying, controllerId, updatedAt
+//   ambience     the shared reading sound ("rain", "cafe", "fireplace" or null)
+// Songs before the current one are the history ("previous" goes back into it);
+// songs after it are "Up next". Every device plays only the current song, with
+// uris: [uri], at the synced position: never Spotify's own queue or a playlist
+// context. The controller (whoever pressed a control last) moves on when a song
+// ends; if it doesn't within 3 s, another reader takes over.
+
+export const QUEUE_MAX = 100;
+const RESTART_MS   = 3_000; // "previous" past this point restarts the song
+const END_GRACE_MS = 1_500; // the controller moves on this long after a song's end
+const TAKEOVER_MS  = 3_000; // ...anyone else this long after it, if nothing changed
+const ENDING_MS    = 800;   // closer than this to the end: don't start the song
+
+export const currentEntry = (jam) => jam?.queue?.find(e => e.id === jam.currentId) || null;
+
+/** Songs after the current one. Empty when nothing is current. */
+export function upNext(jam) {
+  const q = jam?.queue || [];
+  const i = q.findIndex(e => e.id === jam?.currentId);
+  return i === -1 ? [] : q.slice(i + 1);
+}
+
+/** A queue entry from a Spotify track object. */
+function entryFor(t, addedBy) {
+  const images = t.album?.images || [];
   return {
-    contextUri:   s.context?.uri || null,
-    trackUri:     t.uri,
-    positionMs:   Math.round(s.position || 0),
-    isPlaying:    !s.paused,
-    controllerId,
-    trackName:    t.name || "",
-    artistName:   t.artists?.map(a => a.name).join(", ") || "",
-    albumArt:     t.album?.images?.[0]?.url || "",
-    albumName:    t.album?.name || "",
-    durationMs:   Math.round(s.duration || 0),
+    id:         randomString(12),
+    uri:        t.uri,
+    name:       t.name || "",
+    artist:     t.artists?.map(a => a.name).join(", ") || "",
+    albumArt:   (images[1] || images[0])?.url || "", // ~300 px
+    durationMs: Math.round(t.duration_ms || 0),
+    addedBy,
   };
 }
 
-const playOn = (device, body) => spotifyFetch(`/me/player/play?device_id=${device}`, {
-  method: "PUT", body: JSON.stringify(body),
-});
-
 /**
- * How far the controller's song has moved on since they wrote the doc, in ms.
+ * Time passed since the doc's position was taken, in ms (not clamped).
  * Never compares the server's updatedAt with this device's raw clock:
  * - with a server clock estimate (see Db.js): serverNow() - updatedAt;
- * - without one, for a doc that arrived live: the time since it arrived here
- *   (it was written moments before), i.e. elapsed = 0 at arrival;
- * - without one, for the doc that was already there when I subscribed: unknown
- *   (null), so the caller waits for an estimate.
- * Clamped to 0 … durationMs.
+ * - without one, for a position that arrived live: the time since it arrived;
+ * - without one, for the position that was already there when I subscribed:
+ *   unknown (null).
  */
-function elapsedSince(d) {
+function rawElapsed(d) {
   if (!d.isPlaying) return 0;
-  let elapsed;
-  if (hasServerClock() && d.updatedAtMs) elapsed = serverNow() - d.updatedAtMs;
-  else if (d.live) elapsed = Date.now() - d.receivedAt;
-  else return null;
-  return Math.min(Math.max(0, elapsed), d.durationMs || Infinity);
+  if (hasServerClock() && d.updatedAtMs) return Math.max(0, serverNow() - d.updatedAtMs);
+  if (d.live) return Math.max(0, Date.now() - d.receivedAt);
+  return null;
 }
+
+/** Where the current song is now, in ms (clamped to its length), or null if unknown. */
+function positionOrNull(d) {
+  const cur = currentEntry(d);
+  if (!cur) return 0;
+  const el = rawElapsed(d);
+  if (el === null) return null;
+  return Math.min((d.positionMs || 0) + el, cur.durationMs || Infinity);
+}
+
+/** The current song's position now, in ms, for display. */
+export const jamPosition = (d) => positionOrNull(d) ?? (d?.positionMs || 0);
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 // Same track, allowing for relinking (the SDK may play a regional copy).
 const sameTrack = (t, uri) => !!t && (t.uri === uri || t.linked_from?.uri === uri);
+
+const playOn = (device, body) => spotifyFetch(`/me/player/play?device_id=${device}`, {
+  method: "PUT", body: JSON.stringify(body),
+});
 
 function premiumMessage(e) {
   return e?.reason === "PREMIUM_REQUIRED" || (e?.status === 403 && /premium/i.test(e.message || ""))
@@ -405,10 +459,31 @@ function premiumMessage(e) {
     : null;
 }
 
+// Pure changes to a Jam (j: the doc read in the transaction; me: my user id).
+// Each returns the fields to write, or null for no change.
+function indexOfCurrent(j) { return j.queue.findIndex(e => e.id === j.currentId); }
+
+function nextPatch(j, me) {
+  const next = j.queue[indexOfCurrent(j) + 1];
+  if (indexOfCurrent(j) === -1 || !next) {
+    return { currentId: null, positionMs: 0, isPlaying: false, controllerId: me };
+  }
+  return { currentId: next.id, positionMs: 0, isPlaying: true, controllerId: me };
+}
+
+/** Make room for `count` songs by dropping played ones (history) from the front. */
+function withRoomFor(j, count) {
+  const queue = [...j.queue];
+  let history = indexOfCurrent(j) === -1 ? queue.length : indexOfCurrent(j);
+  while (queue.length + count > QUEUE_MAX && history > 0) { queue.shift(); history--; }
+  return queue;
+}
+
 // ─── useSpotify ───────────────────────────────────────────────────────────────
 // Mounted once per room by ReaderPage, so the player keeps playing while the
-// music panel is closed. It disconnects only when the reader leaves the room
-// (unmount) or disconnects Spotify (logout).
+// Jam panel is closed. It disconnects only when the reader leaves the room
+// (unmount) or disconnects Spotify (logout). The Jam doc is followed by every
+// reader, with or without Spotify.
 export function useSpotify({ roomId, myUserId, session }) {
   const authState = useSyncExternalStore(subscribeAuth, getAuth);
   const signedIn  = !!authState.token;
@@ -418,70 +493,58 @@ export function useSpotify({ roomId, myUserId, session }) {
   const [notReady,     setNotReady]     = useState(false);
   const [playerState,  setPlayerState]  = useState(null);
   const [playerError,  setPlayerError]  = useState(null);
-  const [musicSync,    setMusicSync]    = useState(null);
+  const [jam,          setJam]          = useState(null);
   const [own,          setOwn]          = useState({ loaded: false, items: [], error: null });
   const [curated,      setCurated]      = useState([]);
 
-  const playerRef     = useRef(null);
-  const deviceIdRef   = useRef(null);
-  const controllerRef = useRef(null); // controllerId of the latest music doc (or me, right after a press)
-  const latestDocRef  = useRef(null);
-  const lastSentRef   = useRef(null); // { doc, at }
-  const applySeq      = useRef(0);
+  const playerRef    = useRef(null);
+  const deviceIdRef  = useRef(null);
+  const latestDocRef = useRef(null);
+  const applySeq     = useRef(0);
+  const modesSetRef  = useRef(null); // the device shuffle/repeat were turned off on
 
-  const write = useCallback((doc) => {
-    if (!doc || !roomId) return;
-    lastSentRef.current = { doc, at: Date.now() };
-    saveMusicState(roomId, doc).catch(e => console.warn("Music sync write:", e));
-  }, [roomId]);
-
-  // ── Apply the other reader's doc to my player ──────────────────────────────
-  const applyRemote = useCallback(async (d, { initial = false } = {}) => {
+  // ── Make my player match the Jam doc ───────────────────────────────────────
+  const applyJam = useCallback(async (d) => {
     const device = deviceIdRef.current;
     const player = playerRef.current;
-    if (!device || !player || !d?.trackUri || !d.controllerId) return;
-    if (initial && !d.isPlaying) return; // don't load a paused song just because I connected
+    if (!device || !player || !d) return;
     const seq   = ++applySeq.current;
     const stale = () => seq !== applySeq.current; // a newer doc arrived meanwhile
-
-    // The doc predates this page and there's no clock estimate yet: the room-open
-    // stamp usually provides one within a second. Wait up to 5 s, then follow
-    // from the written position rather than not at all.
-    for (let i = 0; i < 20 && elapsedSince(d) === null; i++) {
-      await sleep(250);
-      if (stale()) return;
-    }
-    // Recomputed just before each use, so time spent in API calls is included.
-    const target = () => Math.max(0, (d.positionMs || 0) + (elapsedSince(d) ?? 0));
+    const cur   = currentEntry(d);
 
     try {
-      const local = await player.getCurrentState();
-      if (stale()) return;
-      if (sameTrack(local?.track_window?.current_track, d.trackUri)) {
-        if (Math.abs((local.position || 0) - target()) > DRIFT_MS) await player.seek(target());
-        if (local.paused && d.isPlaying) await player.resume();
-        if (!local.paused && !d.isPlaying) await player.pause();
+      if (!cur || !d.isPlaying) {
+        const local = await player.getCurrentState();
+        if (!stale() && local && !local.paused) await player.pause();
         return;
       }
-
-      const play = (body) => playOn(device, body);
-      if (d.contextUri) {
-        try {
-          await play({ context_uri: d.contextUri, offset: { uri: d.trackUri }, position_ms: target() });
-        } catch (e) {
-          if (premiumMessage(e)) throw e;
-          // The track isn't in that context for me (e.g. a regional copy): play it alone.
-          await play({ uris: [d.trackUri], position_ms: target() });
-        }
-      } else {
-        await play({ uris: [d.trackUri], position_ms: target() });
+      // A position written before this page opened needs the server clock
+      // estimate; the room-open stamp usually gives one within a second. Wait
+      // up to 5 s, then follow from the written position rather than not at all.
+      for (let i = 0; i < 20 && positionOrNull(d) === null; i++) {
+        await sleep(250);
+        if (stale()) return;
       }
+      // Recomputed just before each use, so time spent in API calls is included.
+      const target = () => Math.round(jamPosition(d));
+      if (cur.durationMs && target() > cur.durationMs - ENDING_MS) return; // ending: the next song follows
+
+      const local = await player.getCurrentState();
       if (stale()) return;
-      // Shuffle off, so my player's natural next track matches the controller's.
+      if (sameTrack(local?.track_window?.current_track, cur.uri)) {
+        if (Math.abs((local.position || 0) - target()) > DRIFT_MS) await player.seek(target());
+        if (local.paused) await player.resume();
+        return;
+      }
+      await playOn(device, { uris: [cur.uri], position_ms: target() });
+      if (stale() || modesSetRef.current === device) return;
+      // Only one song is ever handed to Spotify, but make sure it neither
+      // repeats nor shuffles into something else.
+      modesSetRef.current = device;
       await spotifyFetch(`/me/player/shuffle?state=false&device_id=${device}`, { method: "PUT" });
-      if (!d.isPlaying) await player.pause();
+      await spotifyFetch(`/me/player/repeat?state=off&device_id=${device}`, { method: "PUT" });
     } catch (e) {
-      setPlayerError(premiumMessage(e) || "Couldn't follow your partner's music: " + e.message);
+      setPlayerError(premiumMessage(e) || "Couldn't play the Jam: " + e.message);
     }
   }, []);
 
@@ -517,31 +580,14 @@ export function useSpotify({ roomId, myUserId, session }) {
       setDeviceId(device_id);
       setNotReady(false);
       setPlayerError(null);
-      // Join in: follow what my partner is playing right now.
-      if (latestDocRef.current?.controllerId !== myUserId) applyRemote(latestDocRef.current, { initial: true });
+      applyJam(latestDocRef.current); // join in with whatever the Jam is playing
     });
     p.addListener("not_ready", () => {
       deviceIdRef.current = null;
       setDeviceId(null);
       setNotReady(true);
     });
-    p.addListener("player_state_changed", (s) => {
-      setPlayerState(s || null);
-      if (!s || controllerRef.current !== myUserId) return;
-      // I'm the controller: publish natural changes (next song, pause from the OS, …).
-      const next = docFromState(s, myUserId);
-      const last = lastSentRef.current;
-      if (!next) return;
-      const expected = last
-        ? last.doc.positionMs + (last.doc.isPlaying ? Date.now() - last.at : 0)
-        : 0;
-      const changed = !last
-        || last.doc.trackUri   !== next.trackUri
-        || last.doc.isPlaying  !== next.isPlaying
-        || last.doc.contextUri !== next.contextUri
-        || Math.abs(expected - next.positionMs) > DRIFT_MS;
-      if (changed) write(next);
-    });
+    p.addListener("player_state_changed", (s) => setPlayerState(s || null));
     p.addListener("initialization_error", ({ message }) => setPlayerError("This browser can't play Spotify here: " + message));
     p.addListener("authentication_error", () => {
       // The token was refused: refresh once and reconnect. If that fails the
@@ -557,8 +603,9 @@ export function useSpotify({ roomId, myUserId, session }) {
       p.disconnect();
       if (playerRef.current === p) playerRef.current = null;
       deviceIdRef.current = null;
+      modesSetRef.current = null;
     };
-  }, [sdkReady, signedIn, myUserId, applyRemote, write]);
+  }, [sdkReady, signedIn, applyJam]);
 
   // ── Playlists: own ones each room visit, curated ones once per session ─────
   useEffect(() => {
@@ -585,48 +632,163 @@ export function useSpotify({ roomId, myUserId, session }) {
     ].filter(sec => sec.items.length > 0);
   }, [curated, own.items]);
 
-  // ── The shared music doc ───────────────────────────────────────────────────
+  // ── The Jam doc ────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!roomId) return;
     return subscribeMusicState(roomId, (data, isFirst) => {
-      // live: written while I'm in the room (not the doc that was already there).
-      const d = { ...data, live: !isFirst, receivedAt: Date.now() };
-      latestDocRef.current  = d;
-      controllerRef.current = d.controllerId || null;
-      setMusicSync(d);
-      if (d.controllerId && d.controllerId !== myUserId) applyRemote(d); // ignore my own writes
+      const prev = latestDocRef.current;
+      // live / receivedAt belong to the position: a change that keeps
+      // updatedAt (a song added, ambience) keeps them too.
+      const samePosition = !!prev && prev.updatedAtMs === data.updatedAtMs;
+      const d = {
+        ...jamFrom(data),
+        updatedAtMs: data.updatedAtMs,
+        live:        samePosition ? prev.live : !isFirst,
+        receivedAt:  samePosition ? prev.receivedAt : Date.now(),
+        version:     (prev?.version ?? 0) + 1,
+      };
+      latestDocRef.current = d;
+      setJam(d);
+      applyJam(d);
     });
-  }, [roomId, myUserId, applyRemote]);
+  }, [roomId, applyJam]);
 
-  // ── Controls: pressing one makes me the controller and writes the doc ──────
-  const runControl = useCallback(async (action) => {
-    const player = playerRef.current;
-    const device = deviceIdRef.current;
-    if (!player || !device) {
-      setPlayerError("Spotify isn't ready in this tab yet. Wait a moment and try again.");
-      return;
-    }
-    controllerRef.current = myUserId;
-    applySeq.current++; // cancel any half-applied remote change
+  // ── Changes, each in a transaction ─────────────────────────────────────────
+  const change = useCallback(async (fn) => {
+    if (!roomId) return false;
     try {
-      await action(player, device);
+      return await updateMusicState(roomId, fn);
     } catch (e) {
-      setPlayerError(premiumMessage(e) || "Spotify: " + e.message);
-      return;
+      setPlayerError("Couldn't update the Jam: " + e.message);
+      return false;
     }
-    // Give the player a moment to reach the new state, then publish it.
-    await new Promise(r => setTimeout(r, 500));
-    const s = await playerRef.current?.getCurrentState();
-    write(docFromState(s, myUserId));
-  }, [myUserId, write]);
+  }, [roomId]);
 
-  const playPlaylist = useCallback((contextUri) => runControl((_, dev) => playOn(dev, { context_uri: contextUri })), [runControl]);
-  const playTrack    = useCallback((trackUri)   => runControl((_, dev) => playOn(dev, { uris: [trackUri] })), [runControl]);
-  const togglePlay   = useCallback(() => runControl(p => p.togglePlay()),    [runControl]);
-  const nextTrack    = useCallback(() => runControl(p => p.nextTrack()),     [runControl]);
-  const prevTrack    = useCallback(() => runControl(p => p.previousTrack()), [runControl]);
-  const seek         = useCallback((ms) => runControl(p => p.seek(ms)),      [runControl]);
-  const setVolume    = useCallback((v) => { playerRef.current?.setVolume(v); }, []);
+  // The current position of the doc read in a transaction. If it is the doc
+  // this page already has, use that (it knows when the position arrived).
+  const positionIn = useCallback((j) => {
+    const latest = latestDocRef.current;
+    if (latest && latest.updatedAtMs === j.updatedAtMs && latest.currentId === j.currentId) return Math.round(jamPosition(latest));
+    const cur = currentEntry(j);
+    const el  = j.isPlaying && hasServerClock() && j.updatedAtMs ? Math.max(0, serverNow() - j.updatedAtMs) : 0;
+    return Math.round(Math.min((j.positionMs || 0) + el, cur?.durationMs || Infinity));
+  }, []);
+
+  // ── The end of a song ──────────────────────────────────────────────────────
+  // Timed from the doc, so every reader agrees on when the song ends. Moving on
+  // only happens if the doc is still the one the timer was set for, so two
+  // readers never skip two songs.
+  useEffect(() => {
+    const d = jam;
+    const cur = currentEntry(d);
+    if (!roomId || !d?.isPlaying || !cur?.durationMs) return;
+    const amController = d.controllerId === myUserId;
+    if (!amController && !signedIn) return; // a reader without Spotify never takes over
+    const wait = amController ? END_GRACE_MS : TAKEOVER_MS;
+    let timer;
+    const check = () => {
+      const el = rawElapsed(d);
+      const remaining = el === null ? 1000 : cur.durationMs - ((d.positionMs || 0) + el) + wait;
+      if (el === null || remaining > 0) { timer = setTimeout(check, Math.min(Math.max(remaining, 250), 30_000)); return; }
+      if (latestDocRef.current?.version !== d.version) return;
+      updateMusicState(roomId, (j) =>
+        j.currentId === d.currentId && j.updatedAtMs === d.updatedAtMs && j.isPlaying ? nextPatch(j, myUserId) : null,
+      ).catch(e => console.warn("Jam: moving to the next song:", e));
+    };
+    check();
+    return () => clearTimeout(timer);
+  }, [jam, roomId, myUserId, signedIn]);
+
+  // ── Controls (any reader with Spotify) ─────────────────────────────────────
+  /** Add songs to the end. Resolves to how many were added (fewer when the queue is full). */
+  const addTracks = useCallback(async (tracks) => {
+    let added = 0;
+    await change((j) => {
+      const queue = withRoomFor(j, tracks.length);
+      const entries = tracks.slice(0, Math.max(0, QUEUE_MAX - queue.length)).map(t => entryFor(t, myUserId));
+      added = entries.length;
+      if (!added) return null;
+      const patch = { queue: [...queue, ...entries] };
+      // Nothing playing: the first new song starts the Jam.
+      if (!currentEntry({ ...j, queue: patch.queue })) {
+        Object.assign(patch, { currentId: entries[0].id, positionMs: 0, isPlaying: true, controllerId: myUserId });
+      }
+      return patch;
+    });
+    return added;
+  }, [change, myUserId]);
+
+  /** Play a song now: it goes right after the current one and starts. */
+  const playNow = useCallback((track) => change((j) => {
+    const queue = withRoomFor(j, 1);
+    const at = queue.findIndex(e => e.id === j.currentId);
+    let pos = at === -1 ? queue.length : at + 1;
+    if (queue.length >= QUEUE_MAX) {
+      // Full of songs still to come: the new one takes the current song's place.
+      if (at === -1) return null;
+      queue.splice(at, 1);
+      pos = at;
+    }
+    const entry = entryFor(track, myUserId);
+    queue.splice(pos, 0, entry);
+    return { queue, currentId: entry.id, positionMs: 0, isPlaying: true, controllerId: myUserId };
+  }), [change, myUserId]);
+
+  const togglePlay = useCallback(() => change((j) => {
+    if (!currentEntry(j)) return null;
+    return { isPlaying: !j.isPlaying, positionMs: positionIn(j), controllerId: myUserId };
+  }), [change, myUserId, positionIn]);
+
+  const nextTrack = useCallback(() => change((j) => (currentEntry(j) ? nextPatch(j, myUserId) : null)), [change, myUserId]);
+
+  const prevTrack = useCallback(() => change((j) => {
+    const i = indexOfCurrent(j);
+    if (i === -1) {
+      // The queue ran out: go back to its last song.
+      const last = j.queue[j.queue.length - 1];
+      return last ? { currentId: last.id, positionMs: 0, isPlaying: true, controllerId: myUserId } : null;
+    }
+    if (positionIn(j) > RESTART_MS || i === 0) return { positionMs: 0, controllerId: myUserId };
+    return { currentId: j.queue[i - 1].id, positionMs: 0, isPlaying: true, controllerId: myUserId };
+  }), [change, myUserId, positionIn]);
+
+  const seek = useCallback((ms) => change((j) => {
+    const cur = currentEntry(j);
+    if (!cur) return null;
+    return { positionMs: Math.round(Math.min(Math.max(0, ms), cur.durationMs || ms)), controllerId: myUserId };
+  }), [change, myUserId]);
+
+  /** Move a song in Up next one place up (-1) or down (+1). */
+  const moveSong = useCallback((id, dir) => change((j) => {
+    const cur = indexOfCurrent(j);
+    const i = j.queue.findIndex(e => e.id === id);
+    const k = i + dir;
+    if (cur === -1 || i <= cur || k <= cur || k >= j.queue.length) return null;
+    const queue = [...j.queue];
+    [queue[i], queue[k]] = [queue[k], queue[i]];
+    return { queue };
+  }), [change]);
+
+  /** Remove a song. Removing the current song moves on to the next. */
+  const removeSong = useCallback((id) => change((j) => {
+    const i = j.queue.findIndex(e => e.id === id);
+    if (i === -1) return null;
+    const queue = j.queue.filter(e => e.id !== id);
+    if (id !== j.currentId) return { queue };
+    return { ...nextPatch(j, myUserId), queue };
+  }), [change, myUserId]);
+
+  /** Clear Up next and the history; the song playing now stays. */
+  const clearQueue = useCallback(() => change((j) => {
+    const cur = currentEntry(j);
+    const queue = cur ? [cur] : [];
+    return queue.length === j.queue.length ? null : { queue };
+  }), [change]);
+
+  /** The shared reading sound; choosing the one already on turns it off. */
+  const setAmbience = useCallback((name) => change((j) => ({ ambience: j.ambience === name ? null : name })), [change]);
+
+  const setVolume = useCallback((v) => { playerRef.current?.setVolume(v); }, []);
 
   const login  = useCallback(() => loginToSpotify(session), [session]);
   const logout = useCallback(() => {
@@ -652,11 +814,12 @@ export function useSpotify({ roomId, myUserId, session }) {
     clearError,
     deviceId:         activeDevice,
     playerState:      signedIn ? playerState : null,
-    musicSync,
+    jam,
     playlistSections,
     playlistsError:   own.error,
     loadingPlaylists: signedIn && !own.loaded,
     login, logout,
-    playPlaylist, playTrack, togglePlay, nextTrack, prevTrack, seek, setVolume,
+    addTracks, playNow, togglePlay, nextTrack, prevTrack, seek, moveSong, removeSong, clearQueue,
+    setAmbience, setVolume,
   };
 }

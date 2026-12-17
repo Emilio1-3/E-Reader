@@ -20,6 +20,7 @@ import {
 	arrayUnion,
 	arrayRemove,
 	FieldPath,
+	Timestamp,
 } from 'firebase/firestore';
 import { removeCachedBook } from './BookCache';
 import { db } from './config';
@@ -234,11 +235,15 @@ export async function joinRoom({ roomId, userId, userName }) {
 	}
 
 	const batch = writeBatch(db);
-	// ✅ Write both partnerId AND partnerName so the host can subscribe to partner's progress
+	// partnerJoinedAt marks where this partner's chat history starts: a new
+	// partner does not see what was said before they joined. Re-opening the
+	// invite as the current partner keeps the original time.
+	const rejoin = data.partnerId === userId;
 	batch.update(roomRef, {
 		partnerId: userId,
 		partnerName: userName,
 		updatedAt: serverTimestamp(),
+		...(rejoin ? {} : { partnerJoinedAt: serverTimestamp() }),
 	});
 
 	const progressRef = doc(db, 'rooms', roomId, 'progress', userId);
@@ -269,6 +274,7 @@ export async function leaveRoom({ roomId, userId }) {
 	batch.update(doc(db, 'rooms', roomId), {
 		partnerId: null,
 		partnerName: null,
+		partnerJoinedAt: null,
 		updatedAt: serverTimestamp(),
 	});
 	batch.delete(doc(db, 'rooms', roomId, 'progress', userId));
@@ -277,12 +283,16 @@ export async function leaveRoom({ roomId, userId }) {
 }
 
 const MY_ROOMS_LIMIT = 30;
+const STALE_UPLOAD_MS = 60 * 60 * 1000; // an upload unfinished after 1 hour has failed
 const toMillis = (ts) => ts?.toMillis?.() ?? null;
 
 /**
- * "My books": every room I host or joined, newest updatedAt first, at most 30.
+ * "My books": every room I host or joined, at most 30. Sorted by when I last
+ * opened the book (my progress doc's openedAt), newest first; rooms I never
+ * opened come last, newest room updatedAt first.
  * Two equality queries with no orderBy, so no composite index is needed; the
- * sort happens here. Rooms whose upload never finished are left out.
+ * sort happens here. Rooms whose upload never finished are left out; those I
+ * host that were created more than an hour ago are deleted, silently.
  * Returns { rooms, allIds }: allIds holds every room id found (before the
  * filter and the limit), so a book's device copy is only removed for rooms
  * that are really gone.
@@ -297,28 +307,43 @@ export async function listMyRooms(userId) {
 	const byId = new Map();
 	for (const d of [...hosted.docs, ...joined.docs]) byId.set(d.id, { roomId: d.id, ...d.data() });
 
-	const list = [...byId.values()]
-		.filter((r) => r.totalChunks > 0)
-		.sort((a, b) => (toMillis(b.updatedAt) ?? 0) - (toMillis(a.updatedAt) ?? 0))
-		.slice(0, MY_ROOMS_LIMIT);
+	const all = [...byId.values()];
+	const now = serverNow();
+	for (const r of all) {
+		const createdMs = toMillis(r.createdAt);
+		if (r.hostId === userId && !r.totalChunks && createdMs !== null && now - createdMs > STALE_UPLOAD_MS) {
+			deleteRoom(r.roomId).catch((e) => console.warn('My books: removing failed upload', r.roomId, e));
+		}
+	}
 
-	const withProgress = await Promise.all(list.map(async (room) => {
+	// Progress is read for every listed room before sorting, since the sort
+	// key (openedAt) lives there.
+	const withProgress = await Promise.all(all.filter((r) => r.totalChunks > 0).map(async (room) => {
 		let myPage = 0;
+		let openedMs = null;
 		let lastOpenedMs = null;
 		try {
 			const p = await getDoc(doc(db, 'rooms', room.roomId, 'progress', userId));
 			if (p.exists()) {
 				const data = p.data();
 				myPage = data.currentPage ?? 0;
-				lastOpenedMs = toMillis(data.openedAt) ?? toMillis(data.updatedAt);
+				openedMs = toMillis(data.openedAt);
+				lastOpenedMs = openedMs ?? toMillis(data.updatedAt);
 			}
 		} catch (e) {
 			console.warn('My books: progress for', room.roomId, e); // the row still shows, without a page
 		}
-		return { ...room, myPage, lastOpenedMs };
+		return { ...room, myPage, openedMs, lastOpenedMs };
 	}));
 
-	return { rooms: withProgress, allIds: new Set(byId.keys()) };
+	withProgress.sort((a, b) => {
+		if (a.openedMs !== null && b.openedMs !== null) return b.openedMs - a.openedMs;
+		if (a.openedMs !== null) return -1;
+		if (b.openedMs !== null) return 1;
+		return (toMillis(b.updatedAt) ?? 0) - (toMillis(a.updatedAt) ?? 0);
+	});
+
+	return { rooms: withProgress.slice(0, MY_ROOMS_LIMIT), allIds: new Set(byId.keys()) };
 }
 
 export async function getRoom(roomId) {
@@ -544,15 +569,39 @@ export async function setMyReaction({ roomId, messageId, userId, emoji, on }) {
 
 // ─── MUSIC SYNC ───────────────────────────────────────────────────────────────
 
+// rooms/{roomId}/music/state is the room's Jam (see src/Usespotify.js):
+//   { queue: [{ id, uri, name, artist, albumArt, durationMs, addedBy }] (≤ 100),
+//     currentId, positionMs, isPlaying, controllerId, updatedAt, ambience }
+// positionMs is the position at updatedAt, so updatedAt is rewritten only
+// together with positionMs. Docs in the older format (no queue array) are
+// treated as empty and overwritten.
+const EMPTY_JAM = { queue: [], currentId: null, positionMs: 0, isPlaying: false, controllerId: null, updatedAt: null, ambience: null };
+
+/** The Jam fields of a music doc; an older-format doc reads as an empty Jam. */
+export function jamFrom(data) {
+	if (!data || !Array.isArray(data.queue)) return { ...EMPTY_JAM, ambience: data?.ambience ?? null };
+	const jam = {};
+	for (const k of Object.keys(EMPTY_JAM)) jam[k] = data[k] ?? EMPTY_JAM[k];
+	return jam;
+}
+
 /**
- * Either reader writes the shared playback state after pressing a control
- * (see src/Usespotify.js for the fields). The whole doc is replaced, so fields
- * from older builds (position, sentAt, duration) disappear on the next write.
+ * Change the Jam in a transaction. change(jam) gets the current doc (with
+ * updatedAtMs) and returns the fields to change, or null to write nothing.
+ * When the change includes positionMs, updatedAt becomes the server's time.
+ * Resolves to true when something was written.
  */
-export async function saveMusicState(roomId, state) {
-	await setDoc(doc(db, 'rooms', roomId, 'music', 'state'), {
-		...state,
-		updatedAt: serverTimestamp(),
+export async function updateMusicState(roomId, change) {
+	const ref = doc(db, 'rooms', roomId, 'music', 'state');
+	return runTransaction(db, async (tx) => {
+		const snap = await tx.get(ref);
+		const jam = jamFrom(snap.exists() ? snap.data() : null);
+		const patch = change({ ...jam, updatedAtMs: jam.updatedAt?.toMillis?.() ?? null });
+		if (!patch) return false;
+		const next = { ...jam, ...patch };
+		if ('positionMs' in patch) next.updatedAt = serverTimestamp();
+		tx.set(ref, next);
+		return true;
 	});
 }
 
@@ -573,12 +622,16 @@ export function subscribeMusicState(roomId, onChange) {
 	});
 }
 
-export function subscribeToMessages({ roomId, onChange }) {
-	const q = query(
-		collection(db, 'rooms', roomId, 'messages'),
-		orderBy('ts', 'asc'),
-		limitToLast(100), // newest 100, still in ascending order
-	);
+/**
+ * The newest 100 messages, oldest first. since (ms, or null): only messages
+ * sent at or after this time. The partner must pass their room's
+ * partnerJoinedAt, because the rules let them read nothing older.
+ */
+export function subscribeToMessages({ roomId, since = null, onChange }) {
+	const col = collection(db, 'rooms', roomId, 'messages');
+	const q = since === null
+		? query(col, orderBy('ts', 'asc'), limitToLast(100)) // newest 100, still in ascending order
+		: query(col, where('ts', '>=', Timestamp.fromMillis(since)), orderBy('ts', 'asc'), limitToLast(100));
 	return onSnapshot(q, (snapshot) => {
 		const msgs = snapshot.docs.map((d) => ({
 			id: d.id,

@@ -21,6 +21,15 @@ service cloud.firestore {
           && (room(roomId).hostId == request.auth.uid
               || room(roomId).get('partnerId', null) == request.auth.uid);
     }
+    // The partner reads only messages sent from when they joined
+    // (partnerJoinedAt), so a new partner never sees an earlier partner's
+    // chat. Rooms joined before this field existed have none: read everything.
+    function canReadMessage(roomId) {
+      return isHost(roomId)
+          || (isMember(roomId)
+              && (room(roomId).get('partnerJoinedAt', null) == null
+                  || resource.data.ts >= room(roomId).partnerJoinedAt));
+    }
     function isMemberAfter(roomId) {
       return signedIn()
           && (roomAfter(roomId).hostId == request.auth.uid
@@ -43,27 +52,30 @@ service cloud.firestore {
       // their own room or replace the partner).
       function hostUpdate() {
         return resource.data.hostId == request.auth.uid
-            && !changed().hasAny(['hostId', 'partnerId', 'partnerName']);
+            && !changed().hasAny(['hostId', 'partnerId', 'partnerName', 'partnerJoinedAt']);
       }
       // After joining, the partner only re-writes their name (on re-join).
       function partnerUpdate() {
         return resource.data.get('partnerId', null) == request.auth.uid
             && changed().hasOnly(['partnerName', 'updatedAt']);
       }
-      // leaveRoom() in src/Db.js: the partner clears exactly partnerId and
-      // partnerName (and updatedAt), so someone else can join.
+      // leaveRoom() in src/Db.js: the partner clears exactly partnerId,
+      // partnerName and partnerJoinedAt (and updatedAt), so someone else can join.
       function leaving() {
         return resource.data.get('partnerId', null) == request.auth.uid
             && request.resource.data.partnerId == null
             && request.resource.data.partnerName == null
-            && changed().hasOnly(['partnerId', 'partnerName', 'updatedAt']);
+            && request.resource.data.get('partnerJoinedAt', null) == null
+            && changed().hasOnly(['partnerId', 'partnerName', 'partnerJoinedAt', 'updatedAt']);
       }
-      // joinRoom() in src/Db.js writes exactly partnerId, partnerName, updatedAt.
+      // joinRoom() in src/Db.js writes exactly partnerId, partnerName,
+      // partnerJoinedAt (the server's time, never backdated) and updatedAt.
       function joining() {
         return resource.data.hostId != request.auth.uid
             && resource.data.get('partnerId', null) == null
             && request.resource.data.partnerId == request.auth.uid
-            && changed().hasOnly(['partnerId', 'partnerName', 'updatedAt']);
+            && request.resource.data.get('partnerJoinedAt', null) == request.time
+            && changed().hasOnly(['partnerId', 'partnerName', 'partnerJoinedAt', 'updatedAt']);
       }
 
       allow get: if signedIn();
@@ -100,9 +112,10 @@ service cloud.firestore {
                           && roomAfter(roomId).get('partnerId', null) == null);
       }
 
-      // Chat: both readers read and post as themselves. Host clears on End Room.
+      // Chat: both readers post as themselves. The host reads everything, the
+      // partner what was sent since they joined. Host clears on End Room.
       match /messages/{messageId} {
-        allow read: if isMember(roomId);
+        allow read: if canReadMessage(roomId);
         allow create: if isMember(roomId)
                       && request.resource.data.userId == request.auth.uid;
         // Reactions: reactions.<uid> = [emoji, ...]; each reader changes only their own.

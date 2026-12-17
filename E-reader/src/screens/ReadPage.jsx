@@ -11,7 +11,9 @@ import {
 } from '../Db';
 import { EndRoomDialog } from './ConfirmDialog';
 import { getCachedBook, saveCachedBook, removeCachedBook } from '../BookCache';
-import { useSpotify, searchTracks, playlistTrackCount, shouldOpenMusic, clearOpenMusic } from '../Usespotify';
+import { useSpotify, shouldOpenMusic, clearOpenMusic } from '../Usespotify';
+import { useAmbience, ambienceLabel } from '../Ambience';
+import JamPanel from './JamPanel';
 
 // pdf.js (~400 kB) is loaded on first use, not with the app. One shared load;
 // a failed load (e.g. offline) is retried next time.
@@ -755,7 +757,7 @@ function FloatingBar({
 
 					<div style={{ width: 1, height: 20, background: 'var(--paper-deep)' }} />
 
-					<button onClick={onOpenMusic} title="Music"
+					<button onClick={onOpenMusic} title="Jam"
 						style={{ width: 36, height: 36, borderRadius: '50%', background: musicOpen ? 'linear-gradient(135deg, #1DB954, #17a348)' : spotifyConnected ? '#1DB954' : 'var(--paper-mid)', border: musicOpen || spotifyConnected ? 'none' : '1.5px solid var(--paper-deep)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', transition: 'all 0.22s ease', flexShrink: 0, position: 'relative', boxShadow: spotifyConnected ? '0 4px 16px rgba(29,185,84,0.35)' : 'none' }}>
 						<svg width="15" height="15" viewBox="0 0 24 24" fill={musicOpen || spotifyConnected ? '#fff' : 'var(--ink-soft)'}>
 							<path d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.721 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z" />
@@ -1511,352 +1513,6 @@ function ChatSidebar({ messages, partner, myUserId, currentPage, onSend, onClose
 	);
 }
 
-// ─── Spotify Logo ─────────────────────────────────────────────────────────────
-function SpotifyLogo({ size = 24, color = 'currentColor' }) {
-	return (
-		<svg width={size} height={size} viewBox="0 0 24 24" fill={color}>
-			<path d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.721 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z" />
-		</svg>
-	);
-}
-
-// ─── Music Sidebar ────────────────────────────────────────────────────────────
-// A view only: the player and sync live in useSpotify, owned by ReaderPage.
-function MusicSidebar({ sp, onClose, isMobile }) {
-	const clientId = sp.clientIdSet;
-
-	const [volume,       setVolumeLocal] = useState(0.6);
-	const [seeking,      setSeeking]     = useState(false);
-	const [seekVal,      setSeekVal]     = useState(0);
-	const [showPlaylists,setShowPlaylists] = useState(false);
-	const [query,        setQuery]       = useState('');
-	const [results,      setResults]     = useState({ q: '', items: [], error: null });
-	const searchTimer = useRef(null);
-	useEffect(() => () => clearTimeout(searchTimer.current), []);
-
-	// Song search, 400 ms after the last keystroke. Results for an older query are dropped.
-	const onQuery = (q) => {
-		setQuery(q);
-		clearTimeout(searchTimer.current);
-		const term = q.trim();
-		if (!term) { setResults({ q: '', items: [], error: null }); return; }
-		searchTimer.current = setTimeout(() => {
-			searchTracks(term)
-				.then(items => setResults(r => (term === q.trim() ? { q: term, items, error: null } : r)))
-				.catch(e => setResults({ q: term, items: [], error: "Couldn't search Spotify: " + e.message }));
-		}, 400);
-	};
-
-	const localTrack  = sp.playerState?.track_window?.current_track;
-	const isPlaying   = sp.signedIn ? !(sp.playerState?.paused ?? true) : false;
-	const position    = sp.playerState?.position    || 0;
-	const duration    = sp.playerState?.duration    || 0;
-	const isLocal     = !!sp.signedIn && !!localTrack;
-
-	const syncedTrack = sp.musicSync;
-	const display = isLocal
-		? {
-			name:     localTrack.name,
-			artist:   localTrack.artists?.map(a => a.name).join(', ') || '',
-			albumArt: localTrack.album?.images?.[0]?.url || '',
-			albumName:localTrack.album?.name || '',
-			isPlaying,
-			position,
-			duration,
-		}
-		: syncedTrack
-		? {
-			name:     syncedTrack.trackName,
-			artist:   syncedTrack.artistName,
-			albumArt: syncedTrack.albumArt,
-			albumName:syncedTrack.albumName,
-			isPlaying:syncedTrack.isPlaying,
-			position: syncedTrack.positionMs ?? syncedTrack.position ?? 0,
-			duration: syncedTrack.durationMs ?? syncedTrack.duration ?? 0,
-		}
-		: null;
-
-	const fmtTime = (ms) => { if (!ms || ms < 0) return '0:00'; const s = Math.floor(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
-	const progressPct = display?.duration ? Math.min(100, ((seeking ? seekVal : display.position) / display.duration) * 100) : 0;
-
-	const handleVolume = (v) => { setVolumeLocal(v); sp.setVolume(v); };
-	const handleSeekCommit = (ms) => {
-		if (!isLocal || !sp.deviceId) return;
-		setSeeking(false);
-		sp.seek(ms);
-	};
-
-	const wrapStyle = { background: '#0d0d0d', display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' };
-
-	const inner = (
-		<>
-			{isMobile && <div className="sheet-handle" style={{ background: '#333' }} />}
-
-			{display?.albumArt && (
-				<div style={{ position: 'absolute', inset: 0, zIndex: 0, backgroundImage: `url(${display.albumArt})`, backgroundSize: 'cover', backgroundPosition: 'center', filter: 'blur(60px) brightness(0.18) saturate(1.8)', transform: 'scale(1.15)', pointerEvents: 'none' }} />
-			)}
-
-			<div style={{ position: 'relative', zIndex: 2, padding: '0.9rem 1rem', display: 'flex', alignItems: 'center', gap: '0.65rem', borderBottom: '1px solid rgba(255,255,255,0.06)', background: 'rgba(13,13,13,0.55)', backdropFilter: 'blur(20px)', flexShrink: 0 }}>
-				<SpotifyLogo size="18" color="#1DB954" />
-				<span style={{ flex: 1, color: '#fff', fontFamily: "'Lora',serif", fontWeight: 700, fontSize: '0.92rem' }}>Music</span>
-				{sp.signedIn && (
-					<>
-						<button
-							onClick={() => setShowPlaylists(v => !v)}
-							title="Browse playlists"
-							style={{ fontSize: '0.61rem', color: showPlaylists ? '#1DB954' : '#888', background: 'transparent', border: '1px solid ' + (showPlaylists ? '#1DB954' : '#2e2e2e'), borderRadius: 6, padding: '2px 9px', cursor: 'pointer', transition: 'all 0.15s' }}>
-							{showPlaylists ? 'Now Playing' : 'Playlists'}
-						</button>
-						<button
-							onClick={sp.logout}
-							style={{ fontSize: '0.61rem', color: '#666', background: 'transparent', border: '1px solid #2e2e2e', borderRadius: 6, padding: '2px 9px', cursor: 'pointer', transition: 'all 0.15s' }}
-							onMouseOver={e => { e.currentTarget.style.color = '#fff'; e.currentTarget.style.borderColor = '#555'; }}
-							onMouseOut={e =>  { e.currentTarget.style.color = '#666'; e.currentTarget.style.borderColor = '#2e2e2e'; }}>
-							Disconnect
-						</button>
-					</>
-				)}
-				<button onClick={onClose} className="sp-btn" style={{ width: 30, height: 30, color: '#777', background: 'rgba(255,255,255,0.07)', borderRadius: '50%', fontSize: '0.82rem' }}>✕</button>
-			</div>
-
-			{sp.signedIn && sp.error && (
-				<div role="alert" style={{ position: 'relative', zIndex: 2, background: '#fdf0ee', borderBottom: '1px solid #e8a090', color: '#c0392b', padding: '6px 1rem', fontSize: '0.78rem', fontWeight: 600, flexShrink: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-					<span style={{ flex: 1 }}>⚠️ {sp.error}</span>
-					<button onClick={sp.clearError} aria-label="Dismiss" style={{ color: '#c0392b', fontWeight: 700, cursor: 'pointer' }}>✕</button>
-				</div>
-			)}
-
-			{!sp.signedIn ? (
-				<div style={{ position: 'relative', zIndex: 1, flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '2rem 1.75rem', gap: '1.5rem', textAlign: 'center', overflowY: 'auto' }}>
-					<div style={{ width: 80, height: 80, borderRadius: '50%', background: 'linear-gradient(135deg,#1DB954 0%,#0f7a35 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 0 0 0 rgba(29,185,84,0.4)', animation: 'spPulse 2.4s ease-in-out infinite', flexShrink: 0 }}>
-						<SpotifyLogo size="40" color="#fff" />
-					</div>
-					<div style={{ maxWidth: 280 }}>
-						<p style={{ color: '#fff', fontFamily: "'Lora',serif", fontWeight: 700, fontSize: '1.1rem', marginBottom: '0.6rem', lineHeight: 1.3 }}>Listen Together</p>
-						<p style={{ color: '#a0a0a0', fontSize: '0.82rem', lineHeight: 1.75 }}>Connect Spotify Premium. Play anything on your phone, laptop, or any device — it syncs live to your reading partner.</p>
-					</div>
-					{!clientId && (
-						<div style={{ width: '100%', background: 'rgba(224,92,74,0.1)', border: '1px solid rgba(224,92,74,0.25)', borderRadius: 10, padding: '0.65rem 0.9rem' }}>
-							<p style={{ color: '#e05c4a', fontSize: '0.73rem', fontWeight: 600 }}>⚠ VITE_SPOTIFY_CLIENT_ID not set in .env</p>
-						</div>
-					)}
-					{sp.error && (
-						<div role="alert" style={{ width: '100%', background: '#fdf0ee', border: '1px solid #e8a090', borderRadius: 10, color: '#c0392b', padding: '6px 1rem', fontSize: '0.78rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.5rem', textAlign: 'left' }}>
-							<span style={{ flex: 1 }}>⚠️ {sp.error}</span>
-							<button onClick={sp.clearError} aria-label="Dismiss" style={{ color: '#c0392b', fontWeight: 700, cursor: 'pointer' }}>✕</button>
-						</div>
-					)}
-					<button onClick={sp.login} disabled={!clientId || sp.connecting}
-						style={{ background: clientId ? '#1DB954' : '#2a2a2a', color: '#fff', border: 'none', borderRadius: 100, padding: '0.85rem 2.5rem', fontWeight: 800, fontSize: '0.92rem', cursor: clientId ? 'pointer' : 'not-allowed', boxShadow: clientId ? '0 4px 24px rgba(29,185,84,0.45)' : 'none', fontFamily: "'Lora',serif", letterSpacing: '0.03em', transition: 'all 0.18s' }}>
-						{sp.connecting ? 'Connecting…' : sp.needsReconnect ? 'Reconnect Spotify' : 'Connect with Spotify'}
-					</button>
-					{syncedTrack && (
-						<div style={{ width: '100%', background: '#181818', border: '1px solid #2a2a2a', borderRadius: 14, padding: '0.9rem', display: 'flex', alignItems: 'center', gap: '0.9rem' }}>
-							{syncedTrack.albumArt && <img src={syncedTrack.albumArt} alt="" style={{ width: 48, height: 48, borderRadius: 8, objectFit: 'cover', flexShrink: 0, boxShadow: '0 4px 12px rgba(0,0,0,0.5)' }} />}
-							<div style={{ flex: 1, minWidth: 0, textAlign: 'left' }}>
-								<p style={{ color: '#999', fontSize: '0.6rem', fontWeight: 700, letterSpacing: '0.08em', marginBottom: 3 }}>PARTNER IS LISTENING TO</p>
-								<p style={{ color: '#fff', fontWeight: 700, fontSize: '0.83rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{syncedTrack.trackName}</p>
-								<p style={{ color: '#777', fontSize: '0.71rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{syncedTrack.artistName}</p>
-							</div>
-						</div>
-					)}
-				</div>
-
-			) : showPlaylists ? (
-				<div style={{ position: 'relative', zIndex: 1, flex: 1, overflowY: 'auto', padding: '0.5rem 0' }}>
-					<div style={{ padding: '0.25rem 1rem 0.5rem' }}>
-						<input
-							type="search" value={query} onChange={e => onQuery(e.target.value)}
-							placeholder="Search songs" aria-label="Search songs"
-							style={{ width: '100%', background: '#1f1f1f', color: '#fff', border: '1px solid #2e2e2e', borderRadius: 100, padding: '0.5rem 0.9rem', fontSize: '0.8rem' }} />
-					</div>
-					{query.trim() && (
-						<div style={{ paddingBottom: '0.5rem', borderBottom: '1px solid rgba(255,255,255,0.06)', marginBottom: '0.5rem' }}>
-							{results.error ? (
-								<p role="alert" style={{ color: '#e05c4a', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>⚠️ {results.error}</p>
-							) : results.q !== query.trim() ? (
-								<p style={{ color: '#555', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>Searching…</p>
-							) : results.items.length === 0 ? (
-								<p style={{ color: '#555', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>No songs found.</p>
-							) : results.items.map(t => (
-								<button
-									key={t.id}
-									onClick={() => { sp.playTrack(t.uri); setShowPlaylists(false); haptic(8); }}
-									style={{ width: '100%', display: 'flex', alignItems: 'center', gap: '0.75rem', padding: '0.45rem 1rem', background: 'none', border: 'none', cursor: 'pointer', textAlign: 'left' }}
-									onMouseOver={e => e.currentTarget.style.background = 'rgba(255,255,255,0.05)'}
-									onMouseOut={e =>  e.currentTarget.style.background = 'none'}>
-									<div style={{ width: 36, height: 36, borderRadius: 4, overflow: 'hidden', background: '#1f1f1f', flexShrink: 0 }}>
-										{t.album?.images?.[0]?.url && <img src={t.album.images[t.album.images.length - 1].url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}
-									</div>
-									<div style={{ flex: 1, minWidth: 0 }}>
-										<p style={{ color: '#fff', fontSize: '0.8rem', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.name}</p>
-										<p style={{ color: '#555', fontSize: '0.68rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.artists?.map(a => a.name).join(', ')}</p>
-									</div>
-								</button>
-							))}
-						</div>
-					)}
-					{sp.playlistsError && <p role="alert" style={{ color: '#e05c4a', fontSize: '0.75rem', padding: '0.5rem 1rem' }}>⚠️ {sp.playlistsError}</p>}
-					{sp.loadingPlaylists ? (
-						<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '3rem', gap: '0.75rem', flexDirection: 'column' }}>
-							<div style={{ width: 24, height: 24, border: '2.5px solid rgba(29,185,84,0.3)', borderTopColor: '#1DB954', borderRadius: '50%', animation: 'spSpin 0.8s linear infinite' }} />
-							<p style={{ color: '#555', fontSize: '0.78rem' }}>Loading playlists…</p>
-						</div>
-					) : sp.playlistSections.length === 0 ? (
-						<p style={{ color: '#555', textAlign: 'center', padding: '2rem', fontSize: '0.82rem' }}>No playlists found.</p>
-					) : sp.playlistSections.map(sec => (
-						<section key={sec.title}>
-						<p style={{ color: '#888', fontSize: '0.62rem', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', padding: '0.6rem 1rem 0.3rem' }}>{sec.title}</p>
-						{sec.items.map(pl => (
-						<button
-							key={pl.id}
-							onClick={() => { sp.playPlaylist(pl.uri); setShowPlaylists(false); haptic(8); }}
-							style={{ width: '100%', display: 'flex', alignItems: 'center', gap: '0.75rem', padding: '0.6rem 1rem', background: 'none', border: 'none', cursor: 'pointer', transition: 'background 0.15s', textAlign: 'left' }}
-							onMouseOver={e => e.currentTarget.style.background = 'rgba(255,255,255,0.05)'}
-							onMouseOut={e =>  e.currentTarget.style.background = 'none'}>
-							<div style={{ width: 44, height: 44, borderRadius: 6, overflow: 'hidden', background: '#1f1f1f', flexShrink: 0 }}>
-								{pl.images?.[0]?.url
-									? <img src={pl.images[0].url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-									: <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.2rem' }}>🎵</div>}
-							</div>
-							<div style={{ flex: 1, minWidth: 0 }}>
-								<p style={{ color: '#fff', fontSize: '0.82rem', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{pl.name}</p>
-								<p style={{ color: '#555', fontSize: '0.68rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-									{pl.owner?.id === 'spotify' ? '✦ Spotify' : pl.owner?.display_name || ''}
-									{playlistTrackCount(pl) ? ` · ${playlistTrackCount(pl)} tracks` : ''}
-								</p>
-							</div>
-						</button>
-						))}
-						</section>
-					))}
-				</div>
-
-			) : sp.connecting ? (
-				<div style={{ position: 'relative', zIndex: 1, flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.75rem' }}>
-					<div style={{ width: 28, height: 28, border: '2.5px solid rgba(29,185,84,0.3)', borderTopColor: '#1DB954', borderRadius: '50%', animation: 'spSpin 0.8s linear infinite' }} />
-					<p style={{ color: '#555', fontSize: '0.78rem' }}>Connecting to Spotify…</p>
-					<p style={{ color: '#3a3a3a', fontSize: '0.68rem' }}>Open Spotify on any device first</p>
-				</div>
-
-			) : sp.signedIn && !sp.deviceId ? (
-				<div style={{ position: 'relative', zIndex: 1, flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '1rem', padding: '2rem', textAlign: 'center' }}>
-					<div style={{ fontSize: '2.5rem', animation: 'floatBob 3s ease-in-out infinite' }}>📱</div>
-					<p style={{ color: '#fff', fontWeight: 700, fontFamily: "'Lora',serif", fontSize: '1rem' }}>Open Spotify</p>
-					<p style={{ color: '#555', fontSize: '0.8rem', lineHeight: 1.75, maxWidth: 240 }}>Open the Spotify app on any device and start playing something. PageTurn will appear as a connected device.</p>
-				</div>
-
-			) : display ? (
-				<div style={{ position: 'relative', zIndex: 1, flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-					<div style={{ padding: '1.5rem 1.5rem 1rem', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1rem', flexShrink: 0 }}>
-						<div style={{ position: 'relative' }}>
-							<div style={{ width: isMobile ? 140 : 180, height: isMobile ? 140 : 180, borderRadius: 16, overflow: 'hidden', boxShadow: '0 20px 60px rgba(0,0,0,0.7), 0 0 0 1px rgba(255,255,255,0.06)', transition: 'transform 0.3s', transform: display.isPlaying ? 'scale(1)' : 'scale(0.94)' }}>
-								{display.albumArt
-									? <img src={display.albumArt} alt="Album art" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-									: <div style={{ width: '100%', height: '100%', background: '#1f1f1f', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '3rem' }}>🎵</div>}
-							</div>
-							{isLocal && display.isPlaying && (
-								<div style={{ position: 'absolute', bottom: 10, right: 10, background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)', borderRadius: 20, padding: '3px 9px', display: 'flex', alignItems: 'center', gap: 5 }}>
-									{[1,2,3].map(i => <span key={i} className="eq-bar" style={{ height: `${4+i*3}px`, animationDelay: `${i*0.14}s` }} />)}
-								</div>
-							)}
-						</div>
-						<div style={{ textAlign: 'center', width: '100%' }}>
-							<p style={{ color: '#fff', fontWeight: 800, fontSize: '1rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginBottom: '0.2rem' }}>{display.name}</p>
-							<p style={{ color: '#a0a0a0', fontSize: '0.8rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{display.artist}</p>
-							{!isLocal && (
-								<span style={{ display: 'inline-block', marginTop: '0.35rem', fontSize: '0.62rem', color: '#1DB954', fontWeight: 700, letterSpacing: '0.07em', background: 'rgba(29,185,84,0.12)', borderRadius: 20, padding: '2px 10px' }}>
-									PARTNER'S MUSIC
-								</span>
-							)}
-						</div>
-					</div>
-
-					<div style={{ padding: '0 1.25rem 0.75rem', flexShrink: 0 }}>
-						<div style={{ marginBottom: '0.85rem' }}>
-							<div style={{ position: 'relative', height: 4, borderRadius: 4, background: 'rgba(255,255,255,0.12)', marginBottom: '0.3rem', cursor: isLocal ? 'pointer' : 'default' }}>
-								<div style={{ position: 'absolute', left: 0, top: 0, height: '100%', width: `${progressPct}%`, background: '#1DB954', borderRadius: 4, transition: seeking ? 'none' : 'width 1s linear', pointerEvents: 'none' }} />
-								<input
-									type="range" min={0} max={display.duration || 100}
-									value={seeking ? seekVal : display.position || 0}
-									onChange={e => { if (!isLocal) return; setSeeking(true); setSeekVal(Number(e.target.value)); }}
-									onMouseUp={e => handleSeekCommit(Number(e.target.value))}
-									onTouchEnd={e => handleSeekCommit(Number(e.target.value))}
-									disabled={!isLocal}
-									className="sp-track-range"
-									style={{ position: 'absolute', inset: 0, width: '100%', margin: 0, opacity: 0, cursor: isLocal ? 'pointer' : 'default' }} />
-							</div>
-							<div style={{ display: 'flex', justifyContent: 'space-between' }}>
-								<span style={{ color: '#666', fontSize: '0.63rem' }}>{fmtTime(seeking ? seekVal : display.position)}</span>
-								<span style={{ color: '#666', fontSize: '0.63rem' }}>{fmtTime(display.duration)}</span>
-							</div>
-						</div>
-
-						<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.65rem', marginBottom: '0.85rem' }}>
-							<button onClick={sp.prevTrack} disabled={!isLocal} className="sp-btn" style={{ width: 40, height: 40, color: isLocal ? '#fff' : '#3a3a3a' }}>
-								<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z" /></svg>
-							</button>
-							<button onClick={sp.togglePlay} disabled={!isLocal} className="sp-btn" style={{ width: 58, height: 58, borderRadius: '50%', background: isLocal ? '#1DB954' : '#2a2a2a', color: '#fff', boxShadow: isLocal ? '0 4px 28px rgba(29,185,84,0.55)' : 'none' }}>
-								{display.isPlaying
-									? <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" /><rect x="14" y="4" width="4" height="16" /></svg>
-									: <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" style={{ marginLeft: 3 }}><polygon points="5 3 19 12 5 21 5 3" /></svg>}
-							</button>
-							<button onClick={sp.nextTrack} disabled={!isLocal} className="sp-btn" style={{ width: 40, height: 40, color: isLocal ? '#fff' : '#3a3a3a' }}>
-								<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" /></svg>
-							</button>
-						</div>
-
-						<div style={{ display: 'flex', alignItems: 'center', gap: '0.7rem' }}>
-							<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke={volume === 0 ? '#666' : '#a0a0a0'} strokeWidth="2" strokeLinecap="round">
-								<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-								{volume > 0   && <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />}
-								{volume > 0.5 && <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />}
-							</svg>
-							<div style={{ flex: 1, position: 'relative', height: 3, borderRadius: 3, background: 'rgba(255,255,255,0.1)' }}>
-								<div style={{ position: 'absolute', left: 0, top: 0, height: '100%', width: `${volume * 100}%`, background: '#a0a0a0', borderRadius: 3, pointerEvents: 'none' }} />
-								<input type="range" min={0} max={1} step={0.01} value={volume} onChange={e => handleVolume(parseFloat(e.target.value))} className="sp-vol-range" style={{ position: 'absolute', inset: 0, width: '100%', margin: 0, opacity: 0, cursor: 'pointer' }} />
-							</div>
-						</div>
-					</div>
-				</div>
-
-			) : (
-				<div style={{ position: 'relative', zIndex: 1, flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '1.25rem', padding: '2.5rem 2rem', textAlign: 'center' }}>
-					<div style={{ width: 64, height: 64, borderRadius: '50%', background: '#1a1a1a', border: '1px solid #2a2a2a', display: 'flex', alignItems: 'center', justifyContent: 'center', animation: 'floatBob 3.5s ease-in-out infinite' }}>
-						<SpotifyLogo size="32" color="#333" />
-					</div>
-					<div>
-						<p style={{ color: '#fff', fontFamily: "'Lora',serif", fontWeight: 700, fontSize: '1rem', marginBottom: '0.45rem' }}>Nothing playing yet</p>
-						<p style={{ color: '#555', fontSize: '0.8rem', lineHeight: 1.75 }}>
-							{sp.deviceId ? 'Press play in Spotify to start listening.' : 'Open Spotify on any device and hit play.'}
-						</p>
-					</div>
-					<button onClick={() => setShowPlaylists(true)} style={{ background: 'rgba(29,185,84,0.15)', color: '#1DB954', border: '1px solid rgba(29,185,84,0.3)', borderRadius: 100, padding: '0.6rem 1.4rem', fontSize: '0.8rem', fontWeight: 700, cursor: 'pointer', transition: 'all 0.18s' }}>
-						Browse Playlists
-					</button>
-				</div>
-			)}
-		</>
-	);
-
-	if (isMobile) {
-		return (
-			<>
-				<div className="sheet-backdrop" onClick={onClose} />
-				<div className="side-sheet music-sheet bottom-sheet" style={{ maxHeight: '90vh' }}>
-					<div style={{ ...wrapStyle, height: '100%' }}>{inner}</div>
-				</div>
-			</>
-		);
-	}
-
-	return (
-		<div className="music-sidebar sidebar-desktop" style={{ ...wrapStyle, width: 360, flexShrink: 0, borderLeft: '1px solid #1f1f1f', height: '100%' }}>
-			{inner}
-		</div>
-	);
-}
-
 // ─── Recursive chapter outline flattener ─────────────────────────────────────
 async function extractChapters(pdfDoc) {
 	try {
@@ -1896,6 +1552,8 @@ export default function ReaderPage() {
 	// syncing) while the panel is closed. It disconnects when you leave the room.
 	const spotify = useSpotify({ roomId, myUserId: userId, session });
 	const spotifyPlaying = !!spotify.playerState && !spotify.playerState.paused;
+	// The room's reading ambience plays here too, with or without Spotify.
+	const ambience = useAmbience(spotify.jam?.ambience ?? null);
 
 	const [pdfDoc, setPdfDoc] = useState(null);
 	const [totalPages, setTotalPages] = useState(0);
@@ -2140,6 +1798,14 @@ export default function ReaderPage() {
 					<button onClick={dismissPartnerLeft} aria-label="Dismiss" style={{ color: '#c0392b', fontWeight: 700, cursor: 'pointer' }}>✕</button>
 				</div>
 			)}
+			{ambience.blocked && !musicOpen && (
+				<div style={{ display: 'flex', justifyContent: 'center', padding: '6px 1rem', flexShrink: 0, zIndex: 30 }}>
+					<button onClick={ambience.resume}
+						style={{ background: 'rgba(29,185,84,0.15)', color: '#17a348', border: '1px solid rgba(29,185,84,0.3)', borderRadius: 100, padding: '0.3rem 1rem', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer' }}>
+						Tap to hear {ambienceLabel(ambience.blocked)}
+					</button>
+				</div>
+			)}
 			{!isOnline && <div className="offline-banner" style={{ background: '#e05c4a', color: '#fff', padding: '6px 1rem', textAlign: 'center', fontSize: '0.75rem', fontWeight: 600, flexShrink: 0, zIndex: 30 }}>📡 No internet — sync paused</div>}
 
 			{/* Top bar */}
@@ -2302,8 +1968,11 @@ export default function ReaderPage() {
 				)}
 
 				{musicOpen && (
-					<MusicSidebar
+					<JamPanel
 						sp={spotify}
+						amb={ambience}
+						me={{ userId, name, color }}
+						partner={partnerObj}
 						onClose={() => setMusicOpen(false)}
 						isMobile={isMobile}
 					/>
