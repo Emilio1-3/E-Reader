@@ -9,6 +9,7 @@ import {
 	updateDoc,
 	collection,
 	query,
+	where,
 	orderBy,
 	limitToLast,
 	onSnapshot,
@@ -20,6 +21,7 @@ import {
 	arrayRemove,
 	FieldPath,
 } from 'firebase/firestore';
+import { removeCachedBook } from './BookCache';
 import { db } from './config';
 
 // ─── PDF Chunked Upload ───────────────────────────────────────────────────────
@@ -257,6 +259,68 @@ export async function updateMyRoomName(roomId, field, name) {
 	await updateDoc(doc(db, 'rooms', roomId), { [field]: name, updatedAt: serverTimestamp() });
 }
 
+/**
+ * Leave a room as its partner: clear partnerId and partnerName (so someone
+ * else can join) and delete my progress doc, in one batch (the rules allow
+ * exactly this). The book's copy on this device is removed too.
+ */
+export async function leaveRoom({ roomId, userId }) {
+	const batch = writeBatch(db);
+	batch.update(doc(db, 'rooms', roomId), {
+		partnerId: null,
+		partnerName: null,
+		updatedAt: serverTimestamp(),
+	});
+	batch.delete(doc(db, 'rooms', roomId, 'progress', userId));
+	await batch.commit();
+	await removeCachedBook(roomId);
+}
+
+const MY_ROOMS_LIMIT = 30;
+const toMillis = (ts) => ts?.toMillis?.() ?? null;
+
+/**
+ * "My books": every room I host or joined, newest updatedAt first, at most 30.
+ * Two equality queries with no orderBy, so no composite index is needed; the
+ * sort happens here. Rooms whose upload never finished are left out.
+ * Returns { rooms, allIds }: allIds holds every room id found (before the
+ * filter and the limit), so a book's device copy is only removed for rooms
+ * that are really gone.
+ * Each room gets myPage (0-based) and lastOpenedMs from my progress doc.
+ */
+export async function listMyRooms(userId) {
+	const rooms = collection(db, 'rooms');
+	const [hosted, joined] = await Promise.all([
+		getDocs(query(rooms, where('hostId', '==', userId))),
+		getDocs(query(rooms, where('partnerId', '==', userId))),
+	]);
+	const byId = new Map();
+	for (const d of [...hosted.docs, ...joined.docs]) byId.set(d.id, { roomId: d.id, ...d.data() });
+
+	const list = [...byId.values()]
+		.filter((r) => r.totalChunks > 0)
+		.sort((a, b) => (toMillis(b.updatedAt) ?? 0) - (toMillis(a.updatedAt) ?? 0))
+		.slice(0, MY_ROOMS_LIMIT);
+
+	const withProgress = await Promise.all(list.map(async (room) => {
+		let myPage = 0;
+		let lastOpenedMs = null;
+		try {
+			const p = await getDoc(doc(db, 'rooms', room.roomId, 'progress', userId));
+			if (p.exists()) {
+				const data = p.data();
+				myPage = data.currentPage ?? 0;
+				lastOpenedMs = toMillis(data.openedAt) ?? toMillis(data.updatedAt);
+			}
+		} catch (e) {
+			console.warn('My books: progress for', room.roomId, e); // the row still shows, without a page
+		}
+		return { ...room, myPage, lastOpenedMs };
+	}));
+
+	return { rooms: withProgress, allIds: new Set(byId.keys()) };
+}
+
 export async function getRoom(roomId) {
 	const snap = await getDoc(doc(db, 'rooms', roomId));
 	return snap.exists() ? { roomId, ...snap.data() } : null;
@@ -293,7 +357,7 @@ async function deleteInBatches(refs) {
 export async function deleteRoom(roomId, { chunkCount = 0 } = {}) {
 	const roomRef = doc(db, 'rooms', roomId);
 	const roomSnap = await getDoc(roomRef);
-	if (!roomSnap.exists()) return;
+	if (!roomSnap.exists()) { await removeCachedBook(roomId); return; }
 
 	// Book chunks have known ids 0..n-1. Deleting by id avoids downloading the
 	// whole book just to list it. Deleting an id that was never written is fine.
@@ -315,6 +379,7 @@ export async function deleteRoom(roomId, { chunkCount = 0 } = {}) {
 	await deleteInBatches(lateMessages.docs.map((d) => d.ref));
 
 	await deleteDoc(roomRef);
+	await removeCachedBook(roomId);
 }
 
 // ─── SERVER CLOCK ─────────────────────────────────────────────────────────────

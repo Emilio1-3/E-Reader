@@ -9,6 +9,8 @@ import {
 	deleteRoom,
 	newClientId,
 } from '../Db';
+import { EndRoomDialog } from './ConfirmDialog';
+import { getCachedBook, saveCachedBook, removeCachedBook } from '../BookCache';
 import { useSpotify, searchTracks, playlistTrackCount, shouldOpenMusic, clearOpenMusic } from '../Usespotify';
 
 // pdf.js (~400 kB) is loaded on first use, not with the app. One shared load;
@@ -646,27 +648,6 @@ function TocSidebar({ chapters, currentPage, totalPages, onNavigate, onClose, is
 }
 
 // ─── End Room Confirm Dialog ──────────────────────────────────────────────────
-function EndRoomDialog({ onConfirm, onCancel }) {
-	return (
-		<div style={{ position: 'fixed', inset: 0, background: 'rgba(26,18,8,0.55)', zIndex: 100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}>
-			<div className="toast-pop" style={{ background: '#fff', borderRadius: 20, padding: '2rem', maxWidth: 360, width: '100%', boxShadow: '0 24px 64px rgba(26,18,8,0.25)', textAlign: 'center' }}>
-				<div style={{ fontSize: '2rem', marginBottom: '0.75rem' }}>📕</div>
-				<h3 style={{ fontFamily: "'Lora', serif", fontSize: '1.2rem', fontWeight: 700, color: 'var(--ink)', marginBottom: '0.5rem' }}>End this room?</h3>
-				<p style={{ color: 'var(--ink-faint)', fontSize: '0.88rem', lineHeight: 1.6, marginBottom: '1.5rem' }}>
-					This will permanently delete the room and the book for both readers. This cannot be undone.
-				</p>
-				<div style={{ display: 'flex', gap: '0.75rem' }}>
-					<button onClick={onCancel} style={{ flex: 1, padding: '0.75rem', border: '1.5px solid var(--paper-deep)', borderRadius: 12, color: 'var(--ink-soft)', fontSize: '0.9rem', fontWeight: 600, background: 'none', cursor: 'pointer' }}>
-						Cancel
-					</button>
-					<button onClick={onConfirm} style={{ flex: 1, padding: '0.75rem', background: 'linear-gradient(135deg, #c0392b, #e74c3c)', border: 'none', borderRadius: 12, color: '#fff', fontSize: '0.9rem', fontWeight: 700, cursor: 'pointer', boxShadow: '0 4px 16px rgba(192,57,43,0.35)' }}>
-						End Room
-					</button>
-				</div>
-			</div>
-		</div>
-	);
-}
 
 // ─── Message Toast ────────────────────────────────────────────────────────────
 function MessageToast({ msg, onDismiss, onOpen }) {
@@ -1946,15 +1927,25 @@ export default function ReaderPage() {
 		pdfjsReady.catch(() => { /* reported below, where it is awaited */ });
 		(async () => {
 			try {
-				let totalChunks = book?.totalChunks;
-				let title = book?.title;
-				if (!totalChunks) {
-					const room = await getRoom(roomId);
-					if (!room?.totalChunks) { if (alive) setPdfError('No PDF found for this room.'); return; }
-					totalChunks = room.totalChunks; title = room.bookTitle;
-					if (alive) setSession((s) => ({ ...s, hostId: s.hostId || room.hostId, book: { ...s?.book, totalChunks, title } }));
+				// The room doc is always read: its createdAt and totalChunks tell
+				// whether the copy kept on this device is still this room's book.
+				const room = await getRoom(roomId);
+				if (!room) { removeCachedBook(roomId); if (alive) setPdfError('This room no longer exists.'); return; }
+				if (!room.totalChunks) { if (alive) setPdfError('No PDF found for this room.'); return; }
+				const totalChunks = room.totalChunks;
+				const title = room.bookTitle;
+				if (alive && (!book?.totalChunks || !book?.title)) {
+					setSession((s) => ({ ...s, hostId: s.hostId || room.hostId, book: { ...s?.book, totalChunks, title } }));
 				}
-				const bytes = await downloadPdfChunked(roomId, totalChunks, (pct) => { if (alive) setDownloadPct(pct); });
+				const meta = { createdAtMs: room.createdAt?.toMillis?.() ?? null, totalChunks };
+				let bytes = await getCachedBook(roomId, meta);
+				if (bytes) {
+					if (alive) setDownloadPct(100);
+				} else {
+					bytes = await downloadPdfChunked(roomId, totalChunks, (pct) => { if (alive) setDownloadPct(pct); });
+					// A Blob copies the bytes now, before pdf.js takes over the buffer.
+					saveCachedBook(roomId, new Blob([bytes], { type: 'application/pdf' }), meta);
+				}
 				const pdfjs = await pdfjsReady;
 				const pdfDocument = await pdfjs.getDocument({ data: bytes }).promise;
 				if (alive) { setPdfDoc(pdfDocument); setTotalPages(pdfDocument.numPages); const chs = await extractChapters(pdfDocument); if (alive) setChapters(chs); }
@@ -1964,7 +1955,7 @@ export default function ReaderPage() {
 		return () => { alive = false; };
 	}, [roomId, setSession]);
 
-	const { myPage, partnerPage, messages, savePage, sendMessage: firebaseSend, loaded, livePartner, roomEnded, partnerTyping, notifyTyping, stopTyping, toggleReaction } = useRoom({
+	const { myPage, partnerPage, messages, savePage, sendMessage: firebaseSend, loaded, livePartner, roomEnded, partnerLeft, dismissPartnerLeft, partnerTyping, notifyTyping, stopTyping, toggleReaction } = useRoom({
 		roomId, myUserId: userId, partnerUserId: partner?.userId && partner.userId !== 'pending' ? partner.userId : null, myName: name, myColor: color,
 	});
 
@@ -2041,9 +2032,10 @@ export default function ReaderPage() {
 	const goHome = useEffectEvent(() => navigate('home'));
 	useEffect(() => {
 		if (!showRoomEnded) return;
+		removeCachedBook(roomId); // the book's copy on this device goes with the room
 		const t = setTimeout(goHome, 3500);
 		return () => clearTimeout(t);
-	}, [showRoomEnded]);
+	}, [showRoomEnded, roomId]);
 
 	const syncToPartner = () => { goToPage(partnerPage + 1); setSyncFlash(true); setTimeout(() => setSyncFlash(false), 2000); };
 
@@ -2140,6 +2132,12 @@ export default function ReaderPage() {
 				<div role="alert" style={{ background: '#fdf0ee', borderBottom: '1px solid #e8a090', color: '#c0392b', padding: '6px 1rem', fontSize: '0.78rem', fontWeight: 600, flexShrink: 0, zIndex: 30, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
 					<span style={{ flex: 1 }}>⚠️ {endError}</span>
 					<button onClick={() => setEndError('')} aria-label="Dismiss" style={{ color: '#c0392b', fontWeight: 700, cursor: 'pointer' }}>✕</button>
+				</div>
+			)}
+			{partnerLeft && (
+				<div role="status" style={{ background: '#fdf0ee', borderBottom: '1px solid #e8a090', color: '#c0392b', padding: '6px 1rem', fontSize: '0.78rem', fontWeight: 600, flexShrink: 0, zIndex: 30, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+					<span style={{ flex: 1 }}>{partnerLeft} left this book</span>
+					<button onClick={dismissPartnerLeft} aria-label="Dismiss" style={{ color: '#c0392b', fontWeight: 700, cursor: 'pointer' }}>✕</button>
 				</div>
 			)}
 			{!isOnline && <div className="offline-banner" style={{ background: '#e05c4a', color: '#fff', padding: '6px 1rem', textAlign: 'center', fontSize: '0.75rem', fontWeight: 600, flexShrink: 0, zIndex: 30 }}>📡 No internet — sync paused</div>}

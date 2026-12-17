@@ -16,6 +16,8 @@ import {
 	deleteDoc,
 	addDoc,
 	collection,
+	query,
+	where,
 	writeBatch,
 	serverTimestamp,
 	arrayUnion,
@@ -77,6 +79,72 @@ before(async () => {
 });
 after(async () => { await testEnv?.cleanup(); });
 beforeEach(async () => { await testEnv.clearFirestore(); await seed(); });
+
+// Mirrors leaveRoom() in src/Db.js.
+async function leave(db, roomId, uid) {
+	const batch = writeBatch(db);
+	batch.update(doc(db, 'rooms', roomId), { partnerId: null, partnerName: null, updatedAt: serverTimestamp() });
+	batch.delete(doc(db, 'rooms', roomId, 'progress', uid));
+	await batch.commit();
+}
+
+describe('listing my rooms ("My books")', () => {
+	const rooms = (db) => collection(db, 'rooms');
+	it('the host can list the rooms they host', async () => {
+		const snap = await assertSucceeds(getDocs(query(rooms(dbFor(HOST)), where('hostId', '==', HOST))));
+		if (snap.size !== 2) throw new Error(`expected 2 rooms, got ${snap.size}`);
+	});
+	it('the partner can list the rooms they joined', async () => {
+		const snap = await assertSucceeds(getDocs(query(rooms(dbFor(PARTNER)), where('partnerId', '==', PARTNER))));
+		if (snap.size !== 1) throw new Error(`expected 1 room, got ${snap.size}`);
+	});
+	it('nobody can list all rooms', async () => {
+		await assertFails(getDocs(rooms(dbFor(HOST))));
+		await assertFails(getDocs(rooms(dbFor(STRANGER))));
+	});
+	it("cannot list another user's rooms", async () => {
+		await assertFails(getDocs(query(rooms(dbFor(STRANGER)), where('hostId', '==', HOST))));
+		await assertFails(getDocs(query(rooms(dbFor(STRANGER)), where('partnerId', '==', PARTNER))));
+		await assertFails(getDocs(query(rooms(dbFor(HOST)), where('partnerId', '==', PARTNER))));
+	});
+	it('signed-out users cannot list rooms', async () => {
+		await assertFails(getDocs(query(rooms(testEnv.unauthenticatedContext().firestore()), where('hostId', '==', HOST))));
+	});
+});
+
+describe('leaving a room', () => {
+	it('the partner can leave: clears partnerId/partnerName and deletes their own progress', async () => {
+		await assertSucceeds(leave(dbFor(PARTNER), FULL_ROOM, PARTNER));
+	});
+	it('after the partner left, someone else can join', async () => {
+		await leave(dbFor(PARTNER), FULL_ROOM, PARTNER);
+		await assertSucceeds(join(dbFor(STRANGER), FULL_ROOM, STRANGER, 'Carol'));
+	});
+	it('the partner cannot change anything else while leaving', async () => {
+		const db = dbFor(PARTNER);
+		await assertFails(updateDoc(doc(db, 'rooms', FULL_ROOM), { partnerId: null, partnerName: null, bookTitle: 'Mine now' }));
+		await assertFails(updateDoc(doc(db, 'rooms', FULL_ROOM), { partnerId: null, partnerName: null, hostId: PARTNER }));
+		await assertFails(updateDoc(doc(db, 'rooms', FULL_ROOM), { partnerId: null, partnerName: null, totalChunks: 0 }));
+		await assertFails(updateDoc(doc(db, 'rooms', FULL_ROOM), { partnerId: STRANGER, partnerName: 'Carol' }));
+	});
+	it("the partner cannot delete the host's progress while leaving", async () => {
+		const db = dbFor(PARTNER);
+		const batch = writeBatch(db);
+		batch.update(doc(db, 'rooms', FULL_ROOM), { partnerId: null, partnerName: null });
+		batch.delete(doc(db, 'rooms', FULL_ROOM, 'progress', HOST));
+		await assertFails(batch.commit());
+	});
+	it('the partner cannot delete their own progress without leaving', async () => {
+		await assertFails(deleteDoc(doc(dbFor(PARTNER), 'rooms', FULL_ROOM, 'progress', PARTNER)));
+	});
+	it('a stranger cannot clear the partner', async () => {
+		await assertFails(updateDoc(doc(dbFor(STRANGER), 'rooms', FULL_ROOM), { partnerId: null, partnerName: null }));
+		await assertFails(leave(dbFor(STRANGER), FULL_ROOM, PARTNER));
+	});
+	it('the host cannot clear the partner either', async () => {
+		await assertFails(updateDoc(doc(dbFor(HOST), 'rooms', FULL_ROOM), { partnerId: null, partnerName: null }));
+	});
+});
 
 describe('creating rooms', () => {
 	it('host can create a room with their own progress in one batch (as createRoom does)', async () => {

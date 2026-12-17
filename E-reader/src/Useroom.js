@@ -26,6 +26,9 @@ export function useRoom({
 	const [loaded, setLoaded] = useState(false);
 	const [livePartner, setLivePartner] = useState(null);
 	const [roomEnded, setRoomEnded] = useState(false);
+	// Name of the partner who just left this room (host's view), until dismissed.
+	const [partnerLeft, setPartnerLeft] = useState(null);
+	const lastPartnerRef = useRef(null); // { id, name } from the previous room snapshot
 	// Sender lookups for chat: names from the room doc, colours (and fallback
 	// names) from each sender's user record, read once and cached.
 	const [roomNames, setRoomNames] = useState({});
@@ -57,6 +60,7 @@ export function useRoom({
 	useEffect(() => {
 		if (!roomId || !myUserId) return;
 		nameCheckedRef.current = false;
+		lastPartnerRef.current = null;
 		return subscribeToRoom(roomId, (roomData) => {
 			// Room doc gone: the host ended the room.
 			if (!roomData) { setRoomEnded(true); return; }
@@ -87,6 +91,17 @@ export function useRoom({
 			}
 
 			if (amHost) {
+				// My partner left (seen while I'm in the room): back to waiting.
+				const previous = lastPartnerRef.current;
+				lastPartnerRef.current = partnerId ? { id: partnerId, name: partnerName } : null;
+				if (!partnerId && previous) {
+					setPartnerLeft(previous.name || 'Your partner');
+					setLivePartner({ userId: 'pending', name: 'Waiting…', color: '#999' });
+					setActivePartnerId(null);
+					hidePartnerTyping();
+					return;
+				}
+				if (partnerId) setPartnerLeft(null);
 				// I am the host — my partner is whoever joined as partnerId
 				if (partnerId && partnerName) {
 					setLivePartner((prev) => ({
@@ -108,7 +123,7 @@ export function useRoom({
 				}
 			}
 		});
-	}, [roomId, myUserId]);
+	}, [roomId, myUserId, hidePartnerTyping]);
 
 	// ── 1b. Stamp openedAt on my progress doc (gives the server clock estimate) ──
 	useEffect(() => {
@@ -276,6 +291,8 @@ export function useRoom({
 		loaded,
 		livePartner: resolvedPartner,
 		roomEnded,
+		partnerLeft,
+		dismissPartnerLeft: () => setPartnerLeft(null),
 		partnerTyping,
 		notifyTyping,
 		stopTyping,
