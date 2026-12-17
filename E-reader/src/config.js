@@ -1,19 +1,14 @@
+// src/config.js
+// Firebase, from the VITE_FIREBASE_* variables (src/env.js). When any is
+// missing nothing is initialised (getAuth would throw on a missing key);
+// index.jsx shows the "not configured" screen instead of the app.
 import { initializeApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider } from "firebase/auth";
 import { getFirestore } from "firebase/firestore";
+import { firebaseConfig, missingEnv } from "./env";
 
-const firebaseConfig = {
-  apiKey: "AIzaSyAdQ87MyLpfF5a2WaFn2zBgn6YqDxhMY6k",
-  authDomain: "e-reading-c8ab2.firebaseapp.com",
-  projectId: "e-reading-c8ab2",
-  storageBucket: "e-reading-c8ab2.firebasestorage.app",
-  messagingSenderId: "273485137438",
-  appId: "1:273485137438:web:820a171aedf1efb87d900f",
-  measurementId: "G-1BSD4RL79R"
-};
+const app = missingEnv.length === 0 ? initializeApp(firebaseConfig) : null;
 
-const app = initializeApp(firebaseConfig);
-
-export const auth           = getAuth(app);
-export const db             = getFirestore(app);
+export const auth           = app ? getAuth(app) : null;
+export const db             = app ? getFirestore(app) : null;
 export const googleProvider = new GoogleAuthProvider();

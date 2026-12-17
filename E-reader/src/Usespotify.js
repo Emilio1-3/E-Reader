@@ -4,9 +4,10 @@
 // listening to the same thing. ReadPage only renders what useSpotify returns.
 import { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
 import { saveMusicState, subscribeMusicState, hasServerClock, serverNow } from "./Db";
+import { spotifyClientId, spotifyRedirectUri } from "./env";
 
-export const SPOTIFY_CLIENT_ID    = import.meta.env.VITE_SPOTIFY_CLIENT_ID || "";
-export const SPOTIFY_REDIRECT_URI = import.meta.env.VITE_SPOTIFY_REDIRECT  || window.location.origin + "/";
+export const SPOTIFY_CLIENT_ID    = spotifyClientId;
+export const SPOTIFY_REDIRECT_URI = spotifyRedirectUri;
 
 const API       = "https://api.spotify.com/v1";
 const TOKEN_URL = "https://accounts.spotify.com/api/token";

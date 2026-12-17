@@ -20,13 +20,38 @@ pdf.js for rendering, and the Spotify Web API and Web Playback SDK.
 
 ```sh
 npm install
+cp .env.example .env    # then fill in the values
 ```
 
-### Firebase
+### Configuration (.env)
 
-The Firebase web config is in `src/config.js`. To use your own project,
-replace the `firebaseConfig` object there with the one from
-**Firebase console → Project settings → Your apps → Web app**.
+All configuration comes from environment variables in `E-reader/.env`, which
+is git-ignored (as is every `.env.*` file except `.env.example`). Vite builds
+every `VITE_` variable into the browser bundle, so these must only ever hold
+public-by-design values (the Firebase web config, the Spotify client ID),
+never a secret.
+
+| Variable | Required | Where to find it |
+| --- | --- | --- |
+| `VITE_FIREBASE_API_KEY` | yes | Firebase web app config: `apiKey` |
+| `VITE_FIREBASE_AUTH_DOMAIN` | yes | `authDomain` |
+| `VITE_FIREBASE_PROJECT_ID` | yes | `projectId` |
+| `VITE_FIREBASE_STORAGE_BUCKET` | yes | `storageBucket` |
+| `VITE_FIREBASE_MESSAGING_SENDER_ID` | yes | `messagingSenderId` |
+| `VITE_FIREBASE_APP_ID` | yes | `appId` |
+| `VITE_SPOTIFY_CLIENT_ID` | no (no music without it) | Spotify developer dashboard |
+| `VITE_SPOTIFY_REDIRECT` | no (defaults to the site's origin + `/`) | a redirect URI registered in the Spotify app |
+
+The Firebase values are under **Firebase console → Project settings → Your
+apps → Web app → SDK setup and configuration**. If a required variable is
+missing, the app shows "PageTurn is not configured. Missing: …" instead of
+starting.
+
+**Hosting:** the values are read when the app is *built*, not when it runs.
+Set the same variables in your hosting provider's environment settings so
+they exist during `npm run build`, and rebuild after any change.
+
+### Firebase
 
 In the Firebase console:
 
@@ -65,15 +90,10 @@ music panel shows that `VITE_SPOTIFY_CLIENT_ID` is not set.
 3. In **User Management**, add every Spotify account that will use the app.
    Apps in Development Mode are limited to 5 users, and the app owner's account
    must have Premium.
-4. Create `E-reader/.env` (it is git-ignored):
-
-   ```
-   VITE_SPOTIFY_CLIENT_ID=<your app's Client ID>
-   VITE_SPOTIFY_REDIRECT=http://127.0.0.1:5173/
-   ```
-
-   For a production build, set `VITE_SPOTIFY_REDIRECT` to the production URI.
-   Vite builds these values into the bundle, so set them before `npm run build`.
+4. In `.env`, set `VITE_SPOTIFY_CLIENT_ID` to the app's Client ID and
+   `VITE_SPOTIFY_REDIRECT` to `http://127.0.0.1:5173/` for development. For
+   the production build, set `VITE_SPOTIFY_REDIRECT` to the production URI in
+   your hosting provider's build environment.
 
 The app uses PKCE, so there is no client secret. Playback needs Spotify Premium.
 Adding a scope to `SCOPES` in `src/Usespotify.js` means every existing user
@@ -132,7 +152,7 @@ npx firebase login
 npx firebase deploy --only firestore:rules --project <your-project-id>
 ```
 
-The project id is `projectId` in `src/config.js`. `firebase.json` points the
+The project id is the value of `VITE_FIREBASE_PROJECT_ID`. `firebase.json` points the
 CLI at `firestore.rules`.
 
 ## Project layout
@@ -145,12 +165,14 @@ src/
   App.jsx                screens, session, loading and error screens
   AppContext.js          context shared with the screens (useApp)
   AuthContext.jsx        sign-in state and the user's profile (useAuth in UseAuth.js)
-  config.js              Firebase config
+  env.js                 reads and checks the VITE_ variables
+  config.js              Firebase setup from env.js
   Db.js                  all Firestore reads and writes
   Useroom.js             live room state: pages, chat, typing, reactions
   Usespotify.js          Spotify sign-in, tokens, player and music sync
   screens/
     AuthScreen.jsx       sign in / sign up
+    ConfigError.jsx      "not configured" screen
     Homepage.jsx         upload a book, share or join a room
     ProfilePage.jsx      name and colour
     ReadPage.jsx         the reader, chat, contents, music panel (loaded on demand)
