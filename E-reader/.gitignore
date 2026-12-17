@@ -22,4 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+# Environment files hold real values: never commit them. The example is safe.
 .env
+.env.*
+!.env.example
